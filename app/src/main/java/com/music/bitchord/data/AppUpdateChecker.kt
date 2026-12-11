@@ -23,15 +23,15 @@ import okhttp3.Request
 import java.io.File
 
 /**
- * BitChord ships as a sideloaded APK off GitHub Releases rather than through
+ * BASA ships as a sideloaded APK off GitHub Releases rather than through
  * a store, so there's nothing to push an update notice on its own — this
  * polls the repo's "latest release" once per launch and compares its tag
  * against the running build.
  *
  * The update itself is also handled here: the release's `.apk` asset is
- * downloaded into the app's cache and handed to the system package installer,
- * so the whole round trip stays inside the app instead of bouncing out to a
- * browser.
+ * downloaded in the background via [AppUpdateService], verified against its
+ * published SHA-256 / size / package name, and handed to the system package
+ * installer so the whole round trip stays inside the app.
  */
 object AppUpdateChecker {
 
@@ -39,8 +39,18 @@ object AppUpdateChecker {
         val version: String,
         val releaseUrl: String,
         val apkUrl: String?,
+        /** SHA-256 GitHub published for the asset, without the `sha256:` prefix. */
+        val apkSha256: String? = null,
+        val apkSize: Long? = null,
         /** The release's own Markdown body, shown as this update's "what's new". */
         val notes: String?,
+    )
+
+    internal data class UpdateAsset(
+        val name: String,
+        val url: String,
+        val sha256: String?,
+        val size: Long?,
     )
 
     const val CACHE_SUBDIR = "updates"
@@ -101,12 +111,20 @@ object AppUpdateChecker {
             val release = json.parseToJsonElement(body) as? JsonObject ?: return@runCatching
             val tag = release["tag_name"]?.jsonPrimitive?.contentOrNull ?: return@runCatching
             val url = release["html_url"]?.jsonPrimitive?.contentOrNull ?: ""
-            val apkUrl = apkAssetUrl(release)
+            val asset = selectUpdateApk(release, Build.SUPPORTED_ABIS.toList(), BuildConfig.UPDATE_APK_PREFIX)
+                ?: selectFallbackBasaAsset(release)
             val rawNotes = release["body"]?.jsonPrimitive?.contentOrNull
             val notes = sanitizeWhatsNew(rawNotes)
             val latest = tag.removePrefix("v")
-            if (isNewer(latest, BuildConfig.VERSION_NAME) && apkUrl != null) {
-                _available.value = UpdateInfo(latest, url, apkUrl, notes)
+            if (isNewer(latest, BuildConfig.VERSION_NAME) && asset != null) {
+                _available.value = UpdateInfo(
+                    version = latest,
+                    releaseUrl = url,
+                    apkUrl = asset.url,
+                    apkSha256 = asset.sha256,
+                    apkSize = asset.size,
+                    notes = notes,
+                )
                 if (context != null && !AppUpdateService.isRunning) {
                     val dir = File(context.cacheDir, CACHE_SUBDIR)
                     val target = File(dir, "basa-$latest.apk")
@@ -251,30 +269,72 @@ object AppUpdateChecker {
     }
 
     /**
-     * Finds the APK asset for this device architecture or universal fallback.
+     * Pick this device's APK: its own ABI split first, then the universal file.
+     * Every asset's published digest and size travel with it so the download
+     * can be verified before the installer sees it.
      */
-    private fun apkAssetUrl(release: JsonObject): String? = runCatching {
+    internal fun selectUpdateApk(
+        release: JsonObject,
+        supportedAbis: List<String>,
+        prefix: String,
+    ): UpdateAsset? {
+        val apks = release["assets"]?.jsonArray
+            ?.mapNotNull { it as? JsonObject }
+            ?.mapNotNull { asset ->
+                val name = asset["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                val url = asset["browser_download_url"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                val ours = name.startsWith(prefix, ignoreCase = true) &&
+                    name.endsWith(".apk", ignoreCase = true) &&
+                    asset["state"]?.jsonPrimitive?.contentOrNull == "uploaded"
+                if (!ours) return@mapNotNull null
+                val digest = asset["digest"]?.jsonPrimitive?.contentOrNull
+                    ?.removePrefix("sha256:")
+                    ?.takeIf { it.length == 64 }
+                val size = asset["size"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+                UpdateAsset(name, url, digest, size)
+            }
+            .orEmpty()
+
+        supportedAbis.forEach { abi ->
+            apks.firstOrNull { it.name.substringBeforeLast('.').endsWith("_$abi", ignoreCase = true) }
+                ?.let { return it }
+        }
+        return apks.firstOrNull { asset ->
+            asset.name.substringBeforeLast('.').substringAfter(prefix).none { it == '_' }
+        }
+    }
+
+    /**
+     * Fallback asset matcher for BASA releases whose APK naming embeds architecture or
+     * "universal" differently from `<prefix>vX.Y.Z_<abi>.apk` (e.g. Gradle's default
+     * `BASA-prod-arm64-v8a-release.apk`).
+     */
+    private fun selectFallbackBasaAsset(release: JsonObject): UpdateAsset? = runCatching {
         val assets = release["assets"]?.jsonArray
             ?.mapNotNull { it as? JsonObject }
             ?: emptyList()
 
         val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull() ?: ""
+        val isTv = BuildConfig.UPDATE_APK_PREFIX.contains("TV", ignoreCase = true)
 
         val targetAsset = assets.firstOrNull { asset ->
             val name = asset["name"]?.jsonPrimitive?.contentOrNull ?: ""
             name.contains("basa", ignoreCase = true) &&
+                name.contains("-tv", ignoreCase = true) == isTv &&
                 name.endsWith(".apk", ignoreCase = true) &&
                 (primaryAbi.isNotEmpty() && name.contains(primaryAbi, ignoreCase = true)) &&
                 asset["state"]?.jsonPrimitive?.contentOrNull == "uploaded"
         } ?: assets.firstOrNull { asset ->
             val name = asset["name"]?.jsonPrimitive?.contentOrNull ?: ""
             name.contains("basa", ignoreCase = true) &&
+                name.contains("-tv", ignoreCase = true) == isTv &&
                 name.endsWith(".apk", ignoreCase = true) &&
                 name.contains("universal", ignoreCase = true) &&
                 asset["state"]?.jsonPrimitive?.contentOrNull == "uploaded"
         } ?: assets.firstOrNull { asset ->
             val name = asset["name"]?.jsonPrimitive?.contentOrNull ?: ""
             name.contains("basa", ignoreCase = true) &&
+                name.contains("-tv", ignoreCase = true) == isTv &&
                 name.endsWith(".apk", ignoreCase = true) &&
                 asset["state"]?.jsonPrimitive?.contentOrNull == "uploaded"
         } ?: assets.firstOrNull { asset ->
@@ -293,7 +353,15 @@ object AppUpdateChecker {
                 asset["state"]?.jsonPrimitive?.contentOrNull == "uploaded"
         }
 
-        targetAsset?.get("browser_download_url")?.jsonPrimitive?.contentOrNull
+        targetAsset?.let { asset ->
+            val name = asset["name"]?.jsonPrimitive?.contentOrNull ?: return@let null
+            val url = asset["browser_download_url"]?.jsonPrimitive?.contentOrNull ?: return@let null
+            val digest = asset["digest"]?.jsonPrimitive?.contentOrNull
+                ?.removePrefix("sha256:")
+                ?.takeIf { it.length == 64 }
+            val size = asset["size"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+            UpdateAsset(name, url, digest, size)
+        }
     }.getOrNull()
 
     /**
@@ -309,6 +377,8 @@ object AppUpdateChecker {
             action = AppUpdateService.ACTION_START
             putExtra(AppUpdateService.EXTRA_URL, url)
             putExtra(AppUpdateService.EXTRA_VERSION, info.version)
+            info.apkSha256?.let { putExtra(AppUpdateService.EXTRA_SHA256, it) }
+            info.apkSize?.let { putExtra(AppUpdateService.EXTRA_SIZE, it) }
         }
         ContextCompat.startForegroundService(context, intent)
     }
@@ -361,20 +431,37 @@ object AppUpdateChecker {
     }
 
     /**
-     * Hands a downloaded APK to the system installer.
-     *
-     * Sideloaded apps need the user's blessing per app ("install unknown apps");
-     * without it the installer intent silently does nothing on most ROMs, so
-     * the user is sent to that one switch first and taps Install again after.
-     * Some TV builds have no such settings screen; there the installer is
-     * launched anyway and shows its own "not allowed" prompt with a way in.
+     * Hands a downloaded APK to the system installer after verifying its package name.
      */
     fun installApk(context: Context, file: File) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !context.packageManager.canRequestPackageInstalls()
+        ) {
+            val opened = runCatching {
+                context.startActivity(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+                        .setData(Uri.parse("package:${context.packageName}"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }.isSuccess
+            if (opened) return
+        }
+        val archive = runCatching { context.packageManager.getPackageArchiveInfo(file.absolutePath, 0) }.getOrNull()
+        if (!isExpectedPackage(archive?.packageName, context.packageName)) {
+            file.delete()
+            File(file.parentFile, "${file.name}.ready").delete()
+            _download.value = DownloadState.Failed("Downloaded APK is not ${context.packageName}")
+            return
+        }
         runCatching {
             val intent = getInstallIntent(context, file)
             context.startActivity(intent)
         }
     }
+
+    /** Whether a downloaded APK's package is the one installed; an unreadable archive is not. */
+    internal fun isExpectedPackage(archivePackage: String?, ownPackage: String): Boolean =
+        archivePackage != null && archivePackage == ownPackage
 
     /** A version split into its numeric dotted parts and whether it carries a "-suffix" (e.g. "-beta2"). */
     private data class ParsedVersion(val parts: List<Int>, val isPreRelease: Boolean)

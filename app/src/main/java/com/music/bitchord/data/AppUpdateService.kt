@@ -22,6 +22,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.Request
 import java.io.File
+import java.security.MessageDigest
 import java.util.Locale
 
 /**
@@ -30,7 +31,8 @@ import java.util.Locale
  * or the phone screen is turned off / device sleeps.
  *
  * Holds a partial wake lock while downloading to ensure the CPU does not sleep
- * and network transfers complete uninterrupted. Shows progress in the notification shade.
+ * and network transfers complete uninterrupted. Verifies size, SHA-256, and
+ * package identity before exposing the finished APK.
  */
 class AppUpdateService : Service() {
 
@@ -64,13 +66,15 @@ class AppUpdateService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                startDownload(url, version)
+                val sha256 = intent.getStringExtra(EXTRA_SHA256)
+                val size = intent.getLongExtra(EXTRA_SIZE, -1L).takeIf { it > 0 }
+                startDownload(url, version, sha256, size)
             }
             else -> {
                 if (downloadJob == null || downloadJob?.isActive != true) {
                     val info = AppUpdateChecker.available.value
                     if (info?.apkUrl != null) {
-                        startDownload(info.apkUrl, info.version)
+                        startDownload(info.apkUrl, info.version, info.apkSha256, info.apkSize)
                     } else {
                         stopSelf()
                         return START_NOT_STICKY
@@ -81,7 +85,7 @@ class AppUpdateService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun startDownload(url: String, version: String) {
+    private fun startDownload(url: String, version: String, expectedSha256: String?, expectedSize: Long?) {
         if (downloadJob?.isActive == true) return
 
         isRunning = true
@@ -106,6 +110,8 @@ class AppUpdateService : Service() {
 
             val success = runCatching {
                 val request = Request.Builder().url(url).build()
+                val digest = MessageDigest.getInstance("SHA-256")
+                var readTotal = 0L
                 Http.client.newCall(request).execute().use { response ->
                     check(response.isSuccessful) { "Download failed: HTTP ${response.code}" }
                     val body = response.body ?: error("Empty download body")
@@ -114,7 +120,6 @@ class AppUpdateService : Service() {
                     body.byteStream().use { input ->
                         partFile.outputStream().use { output ->
                             val buffer = ByteArray(64 * 1024)
-                            var readTotal = 0L
 
                             while (isActive) {
                                 if (AppUpdateChecker.isDownloadCancelled()) {
@@ -126,6 +131,7 @@ class AppUpdateService : Service() {
                                 val read = input.read(buffer)
                                 if (read == -1) break
                                 output.write(buffer, 0, read)
+                                digest.update(buffer, 0, read)
                                 readTotal += read
 
                                 val fraction = if (total > 0) {
@@ -150,15 +156,35 @@ class AppUpdateService : Service() {
                 if (AppUpdateChecker.isDownloadCancelled()) {
                     partFile.delete()
                     false
+                } else if (!partFile.exists() || partFile.length() == 0L) {
+                    partFile.delete()
+                    error("Downloaded file is empty")
                 } else {
-                    if (partFile.exists() && partFile.length() > 0) {
-                        if (target.exists()) target.delete()
-                        partFile.renameTo(target)
-                        runCatching { readyMarker.createNewFile() }
-                        true
-                    } else {
-                        error("Downloaded file is empty")
+                    val actualSha256 = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+                    val failure = when {
+                        expectedSize != null && readTotal != expectedSize ->
+                            "Downloaded APK size does not match the release"
+                        !expectedSha256.isNullOrBlank() && !expectedSha256.equals(actualSha256, ignoreCase = true) ->
+                            "Downloaded APK failed its SHA-256 check"
+                        else -> {
+                            val archive = runCatching {
+                                packageManager.getPackageArchiveInfo(partFile.absolutePath, 0)
+                            }.getOrNull()
+                            if (!AppUpdateChecker.isExpectedPackage(archive?.packageName, packageName)) {
+                                "Downloaded APK is not $packageName"
+                            } else {
+                                null
+                            }
+                        }
                     }
+                    if (failure != null) {
+                        partFile.delete()
+                        error(failure)
+                    }
+                    if (target.exists()) target.delete()
+                    check(partFile.renameTo(target)) { "Failed to finalize downloaded APK" }
+                    runCatching { readyMarker.createNewFile() }
+                    true
                 }
             }
 
@@ -274,6 +300,8 @@ class AppUpdateService : Service() {
         const val ACTION_CANCEL = "com.music.bitchord.action.CANCEL_UPDATE_DOWNLOAD"
         const val EXTRA_URL = "extra_url"
         const val EXTRA_VERSION = "extra_version"
+        const val EXTRA_SHA256 = "extra_sha256"
+        const val EXTRA_SIZE = "extra_size"
         const val EXTRA_SHOW_UPDATE_DIALOG = "extra_show_update_dialog"
 
         private const val CHANNEL_ID = "app_updates"
@@ -383,4 +411,3 @@ class AppUpdateService : Service() {
         }
     }
 }
-

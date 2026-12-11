@@ -1,7 +1,9 @@
 package com.music.bitchord.data.sources.addon
 
+import com.music.bitchord.BuildConfig
 import com.music.bitchord.data.Http
 import com.music.bitchord.data.TrackLog
+import com.music.bitchord.data.sources.readBounded
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -46,6 +48,21 @@ sealed interface DetectedFormat {
     data class Unsupported(val reason: String) : DetectedFormat
 }
 
+/**
+ * When this build blocks cleartext (see cleartextPermitted), accepting an `http://`
+ * addon would only fail later as a generic "nothing answered". Say what is
+ * actually wrong instead.
+ */
+internal fun cleartextAddonRefusal(url: String, cleartextAllowed: Boolean): String? {
+    val parsed = url.toHttpUrlOrNull() ?: return null
+    if (!cleartextAllowed && parsed.scheme == "http") {
+        return "BASA requires an HTTPS addon address; plain HTTP is blocked by this build's network policy"
+    }
+    return null
+}
+
+private const val MAX_INDEX_BYTES = 4L * 1024 * 1024
+
 object SourceFormats {
 
     private const val TAG = "BitChord"
@@ -79,8 +96,11 @@ object SourceFormats {
         val url = rawUrl.trim().trimEnd('/')
         if (url.toHttpUrlOrNull() == null) {
             return@withContext Result.success(
-                DetectedFormat.Unsupported("That is not a web address BitChord can open"),
+                DetectedFormat.Unsupported("That is not a web address BASA can open"),
             )
+        }
+        cleartextAddonRefusal(url, cleartextAllowed = com.music.bitchord.data.sources.cleartextPermitted(url))?.let { refusal ->
+            return@withContext Result.success(DetectedFormat.Unsupported(refusal))
         }
 
         val base = AddonClient.normalizeBase(url)
@@ -135,7 +155,7 @@ object SourceFormats {
 
         val obj = root as? JsonObject
             ?: return DetectedFormat.Unsupported(
-                "That JSON is a list, and every format BitChord reads is an object",
+                "That JSON is a list, and every format BASA reads is an object",
             )
 
         // 1. A module index: JS plugins filed under "category:*" keys. First
@@ -171,7 +191,7 @@ object SourceFormats {
             if (manifest.resources.isNotEmpty() && !manifest.declares("search")) {
                 val declared = manifest.resources.joinToString(", ")
                 return DetectedFormat.Unsupported(
-                    "This addon declares $declared — BitChord needs search",
+                    "This addon declares $declared — BASA needs search",
                 )
             }
             return DetectedFormat.Addon(manifest, AddonClient.normalizeBase(url))
@@ -185,7 +205,7 @@ object SourceFormats {
             .firstOrNull { it.value is JsonArray && (it.value as JsonArray).isNotEmpty() }?.key
         if (listKey != null) {
             return DetectedFormat.Unsupported(
-                "That JSON lists \"$listKey\", which is not a format BitChord reads",
+                "That JSON lists \"$listKey\", which is not a format BASA reads",
             )
         }
 
@@ -212,12 +232,14 @@ object SourceFormats {
             .header("Accept", "application/json")
             .header("User-Agent", "BitChord/v${com.music.bitchord.BuildConfig.VERSION_NAME}")
             .build()
-        Http.client.newCall(request).execute().use { response ->
+        Http.transportClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 if (response.code >= 500) throw AddonUnavailable("HTTP ${response.code}")
                 throw AddonException("HTTP ${response.code}")
             }
-            response.body?.string()?.takeIf { it.isNotBlank() }
+            val body = response.body ?: throw AddonException("Empty response")
+            val bytes = body.byteStream().use { readBounded(it, MAX_INDEX_BYTES) }
+            bytes.toString(Charsets.UTF_8).takeIf { it.isNotBlank() }
                 ?: throw AddonException("Empty response")
         }
     }.onFailure {

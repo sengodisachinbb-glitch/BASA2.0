@@ -165,7 +165,7 @@ func (l *ipRateLimiter) Allow(ip string) bool {
 
 func clientIP(r *http.Request) string {
 	if config.TrustProxy {
-		if forwarded := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0]); forwarded != "" {
+		if forwarded := forwardedClientIP(r.Header.Get("X-Forwarded-For")); forwarded != "" {
 			return forwarded
 		}
 	}
@@ -174,6 +174,36 @@ func clientIP(r *http.Request) string {
 		return host
 	}
 	return r.RemoteAddr
+}
+
+// forwardedClientIP returns the address our own proxy says the request came
+// from, or "" when the header cannot be trusted.
+//
+// The list is append-only as a request passes through proxies, so the *last*
+// entry is the one written by the proxy directly in front of us, and every
+// entry before it was supplied by the client and may be anything at all. The
+// first entry is what an attacker writes to look like somebody else, and
+// trusting it made the per-IP limits evadeable by setting a header.
+//
+// The nearest entry has to parse as an address. If it does not, the header is
+// malformed and the caller falls back to the socket address rather than
+// guessing which of several unverified values was meant.
+func forwardedClientIP(header string) string {
+	parts := strings.Split(header, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		candidate := strings.TrimSpace(parts[i])
+		if candidate == "" {
+			continue
+		}
+		if host, _, err := net.SplitHostPort(candidate); err == nil {
+			candidate = host
+		}
+		if net.ParseIP(candidate) != nil {
+			return candidate
+		}
+		return ""
+	}
+	return ""
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}) bool {
@@ -271,14 +301,8 @@ func handleTime(w http.ResponseWriter, r *http.Request) {
 }
 
 // handlePresence takes the open apps' heartbeat:
-// {"id": "<install uuid>", "platform": "android"|"pc", "open": true|false}.
+// {"id": "<install uuid>", "platform": "android"|"pc"|"browser", "open": true|false}.
 func handlePresence(w http.ResponseWriter, r *http.Request) {
-	// Only the apps ping, and they send no Origin. Refusing browsers stops any web
-	// page from making its visitors post made-up installs from their addresses.
-	if r.Header.Get("Origin") != "" {
-		jsonError(w, http.StatusForbidden, "origin_not_allowed", "Presence is only accepted from the apps.")
-		return
-	}
 	if !presenceLimiter.Allow(clientIP(r)) {
 		jsonError(w, http.StatusTooManyRequests, "rate_limited", "Too many presence pings from this address.")
 		return
@@ -298,11 +322,19 @@ func handlePresence(w http.ResponseWriter, r *http.Request) {
 	}
 	platform, ok := presence.ParsePlatform(body.Platform)
 	if !ok {
-		jsonError(w, http.StatusUnprocessableEntity, "invalid_platform", "platform must be android or pc.")
+		jsonError(w, http.StatusUnprocessableEntity, "invalid_platform", "platform must be android, pc or browser.")
 		return
 	}
 	if body.Open == nil {
 		jsonError(w, http.StatusUnprocessableEntity, "invalid_open", "open must be true or false.")
+		return
+	}
+	// The native apps send no Origin; only the web player does, and only from a
+	// named origin. Refusing every other browser stops any web page from making
+	// its visitors post made-up installs from their addresses.
+	origin := r.Header.Get("Origin")
+	if (platform == presence.Browser) != (origin != "") || (origin != "" && !config.IsAllowedOrigin(origin)) {
+		jsonError(w, http.StatusForbidden, "origin_not_allowed", "Presence is only accepted from the apps and the web player.")
 		return
 	}
 	if *body.Open {
@@ -373,7 +405,9 @@ func handleCreateParty(w http.ResponseWriter, r *http.Request) {
 	}
 
 	p.Lock()
-	m, err := p.Join(req.UserId, req.DeviceId, req.DisplayName, req.AvatarUrl)
+	// A brand-new party has no member for this device yet, so there is nothing
+	// to authenticate against; the token is issued by this call.
+	m, err := p.Join(req.UserId, req.DeviceId, req.DisplayName, req.AvatarUrl, "")
 	if err != nil {
 		p.Unlock()
 		store.Drop(p.Code)
@@ -420,7 +454,10 @@ func handleJoinParty(w http.ResponseWriter, r *http.Request) {
 	}
 
 	p.Lock()
-	m, err := p.Join(req.UserId, req.DeviceId, req.DisplayName, req.AvatarUrl)
+	// The credential travels in the Authorization header rather than the body: it
+	// is the token this membership was issued, and a device id alone no longer
+	// reclaims it.
+	m, err := p.Join(req.UserId, req.DeviceId, req.DisplayName, req.AvatarUrl, parseBearerToken(r))
 	if err != nil {
 		p.Unlock()
 		if pe, ok := err.(*party.PartyError); ok {
@@ -603,7 +640,7 @@ var inviteTemplate = template.Must(template.New("invite").Parse(`<!DOCTYPE html>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>BitChord Listen Together - Party {{.Code}}</title>
+    <title>BASA Listen Together - Party {{.Code}}</title>
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body {
@@ -738,7 +775,7 @@ var inviteTemplate = template.Must(template.New("invite").Parse(`<!DOCTYPE html>
                 <span>Listen Together • {{.MemberCount}} in party</span>
             </div>
             <h1>Join the Music Party</h1>
-            <p class="subtitle">Opening BitChord to sync playback in real time.</p>
+            <p class="subtitle">Opening BASA to sync playback in real time.</p>
             <div class="code-box">
                 <div class="code-label">Party Code</div>
                 <div class="code-val">{{.Code}}</div>
@@ -746,10 +783,10 @@ var inviteTemplate = template.Must(template.New("invite").Parse(`<!DOCTYPE html>
                     <div class="now-playing">🎵 {{.CurrentSongTitle}} - {{.CurrentSongArtist}}</div>
                 {{end}}
             </div>
-            <a id="joinBtn" href="{{.IntentURI}}" class="btn">Join Party in BitChord</a>
+            <a id="joinBtn" href="{{.IntentURI}}" class="btn">Join Party in BASA</a>
             <p class="footer-note">
                 Didn’t open automatically? Tap the button above.<br>
-                Don't have BitChord yet? <a href="https://github.com/kushagrasinghx/BitChord/releases" target="_blank" rel="noopener">Download it here</a>.
+                Don't have BASA yet? <a href="https://github.com/sengodisachinbb-glitch/BASA2.0/releases" target="_blank" rel="noopener">Download it here</a>.
             </p>
             <script>
                 var intentUri = {{.IntentURI}};
@@ -1280,38 +1317,87 @@ func startHeartbeatTicker() {
 	if interval < 1*time.Second {
 		interval = 1 * time.Second
 	}
+	runHeartbeatPasses(interval, 0, heartbeatPass)
+}
+
+// runHeartbeatPasses drives [pass] from a ticker. Passes are strictly
+// sequential: one that is waiting on a stalled socket still has to return before
+// the next starts, so slow parties cannot make heartbeat passes pile up. A
+// [limit] above zero runs that many passes and returns, which is how the
+// scheduling is tested without waiting for the production interval.
+func runHeartbeatPasses(interval time.Duration, limit int, pass func()) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-
-	for range ticker.C {
-		now := clock.NowMs()
-		for _, p := range store.All() {
-			if len(hubInst.MembersOnline(p.Code)) > 0 {
-				p.Lock()
-				sf := stateFrame(p)
-				p.Unlock()
-				hubInst.Broadcast(p.Code, sf, "")
+	for {
+		<-ticker.C
+		pass()
+		if limit > 0 {
+			limit--
+			if limit == 0 {
+				return
 			}
 		}
+	}
+}
 
-		changed := store.Sweep(now)
-		for _, p := range changed {
-			p.Lock()
-			mf := membersFrame(p)
-			p.Unlock()
-			hubInst.Broadcast(p.Code, mf, "")
-		}
+// heartbeatFanOut writes one party's heartbeat per goroutine, because a single
+// broadcast waits for every target write and each of those is capped by the
+// socket write deadline: sequentially, one client that stopped reading would hold
+// the heartbeat of every party after it [SEC-13].
+//
+// A panic in one party's write is contained rather than fatal, since it now runs
+// on a goroutine of its own.
+func heartbeatFanOut(codes []string, beat func(code string)) {
+	var wg sync.WaitGroup
+	for _, code := range codes {
+		wg.Add(1)
+		go func(c string) {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("heartbeat for party %s panicked: %v", c, r)
+				}
+			}()
+			beat(c)
+		}(code)
+	}
+	wg.Wait()
+}
 
-		activeCodes := hubInst.ActiveCodes()
-		liveParties := store.All()
-		liveMap := make(map[string]bool)
-		for _, lp := range liveParties {
-			liveMap[lp.Code] = true
+func heartbeatPass() {
+	now := clock.NowMs()
+	codes := make([]string, 0, 8)
+	frames := make(map[string]interface{}, 8)
+	for _, p := range store.All() {
+		if len(hubInst.MembersOnline(p.Code)) == 0 {
+			continue
 		}
-		for _, code := range activeCodes {
-			if !liveMap[code] {
-				hubInst.DropParty(code)
-			}
+		p.Lock()
+		frames[p.Code] = stateFrame(p)
+		p.Unlock()
+		codes = append(codes, p.Code)
+	}
+	heartbeatFanOut(codes, func(code string) {
+		hubInst.Broadcast(code, frames[code], "")
+	})
+
+	changed := store.Sweep(now)
+	for _, p := range changed {
+		p.Lock()
+		mf := membersFrame(p)
+		p.Unlock()
+		hubInst.Broadcast(p.Code, mf, "")
+	}
+
+	activeCodes := hubInst.ActiveCodes()
+	liveParties := store.All()
+	liveMap := make(map[string]bool)
+	for _, lp := range liveParties {
+		liveMap[lp.Code] = true
+	}
+	for _, code := range activeCodes {
+		if !liveMap[code] {
+			hubInst.DropParty(code)
 		}
 	}
 }

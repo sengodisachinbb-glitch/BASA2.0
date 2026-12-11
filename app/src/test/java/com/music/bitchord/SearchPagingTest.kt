@@ -3,8 +3,8 @@ package com.music.bitchord
 import com.music.bitchord.data.innertube.InnertubeParser
 import com.music.bitchord.data.model.ArtistNameIndex
 import com.music.bitchord.data.model.BrowseType
-import com.music.bitchord.data.model.SearchResult
 import com.music.bitchord.data.model.PromotedSongs
+import com.music.bitchord.data.model.SearchResult
 import com.music.bitchord.data.model.ShelfItem
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -421,6 +421,57 @@ class SearchPagingTest {
         assertEquals("Ed Sheeran", songs.first { it.videoId == "shape" }.artist)
         assertEquals("Pratibimb Productions", songs.first { it.videoId == "cover" }.artist)
         assertNull(songs.first { it.videoId == "cover" }.artistId)
+    }
+
+    /**
+     * Signed out, "tum hi ho" promotes an uncatalogued "Episode" upload over
+     * the song itself. The card goes; the real track below it stays first.
+     */
+    @Test
+    fun `an uncatalogued episode card does not take the top result`() {
+        val json = """
+        {
+          "contents": [
+            {
+              "musicCardShelfRenderer": {
+                "title": { "runs": [{ "text": "Tum Hi Ho" }] },
+                "subtitle": { "runs": [
+                  { "text": "Episode" }, { "text": " • " }, { "text": "Mar 23, 2013" },
+                  { "text": " • " }, { "text": "Arijit Singh" }
+                ] },
+                "onTap": { "browseEndpoint": {
+                  "browseId": "MPEDNUo8CKI34o4",
+                  "browseEndpointContextSupportedConfigs": {
+                    "browseEndpointContextMusicConfig": {
+                      "pageType": "MUSIC_PAGE_TYPE_NON_MUSIC_AUDIO_TRACK_PAGE"
+                    }
+                  }
+                } }
+              }
+            },
+            {
+              "musicResponsiveListItemRenderer": {
+                "playlistItemData": { "videoId": "tumhiho" },
+                "flexColumns": [
+                  { "musicResponsiveListItemFlexColumnRenderer": {
+                    "text": { "runs": [{ "text": "Tum Hi Ho" }] }
+                  } },
+                  { "musicResponsiveListItemFlexColumnRenderer": {
+                    "text": { "runs": [
+                      { "text": "Song" }, { "text": " • " }, { "text": "Arijit Singh" }
+                    ] }
+                  } }
+                ]
+              }
+            }
+          ]
+        }
+        """.trimIndent()
+
+        val page = InnertubeParser.parseSearchPage(Json.parseToJsonElement(json).jsonObject)
+
+        assertTrue(page.rows.none { it is SearchResult.Browse })
+        assertEquals("tumhiho", (page.rows.first() as SearchResult.Track).song.videoId)
     }
 
     @Test

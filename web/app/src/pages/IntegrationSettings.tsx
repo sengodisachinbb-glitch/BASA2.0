@@ -1,5 +1,5 @@
 import type { DiscordPresenceOptions } from '@bitchord/shared/bridge';
-import { APPLE_ORIGINS, useAppleAccess } from '@/data/apple/artistArt';
+import { useAppleAccess } from '@/data/apple/artistArt';
 import { useAppleSettings } from '@/data/apple/motionArt';
 import { useHostAccess } from '@/extension/useHostAccess';
 import { LYRIC_EXTENSION_ORIGINS } from '@/lyrics/http';
@@ -20,6 +20,7 @@ import {
   type SpotifyAuthStatus,
 } from '@/extension/useSpotifyAuth';
 import { settingsUi } from './settingsStyles';
+import { Select } from '@/components/Select';
 
 /** Allowed, or an Allow button that opens the extension's permission page. */
 function HostAccessValue({ access, request }: ReturnType<typeof useHostAccess>) {
@@ -63,13 +64,11 @@ export function AppleMusicToggles() {
 }
 
 /**
- * The lyric sources a page can't ask itself (KuGou, Musixmatch, Genius,
- * PaxSenix…), as in the Lyrics dialog. Apple's hosts are granted under Apple
- * Music, so they aren't asked for twice.
+ * The lyric sources a page can't ask itself (KuGou, Genius…), as in the Lyrics
+ * dialog.
  */
-const LYRIC_ONLY_ORIGINS = LYRIC_EXTENSION_ORIGINS.filter((o) => !APPLE_ORIGINS.includes(o));
 export function LyricSourcesAccess() {
-  return <HostAccessValue {...useHostAccess(LYRIC_ONLY_ORIGINS)} />;
+  return <HostAccessValue {...useHostAccess(LYRIC_EXTENSION_ORIGINS)} />;
 }
 
 /** The Spotify row's words and button (SpotifyLibraryScreen's states). */
@@ -197,40 +196,25 @@ export function DiscordSettings() {
           <>
             <label className={settingsUi.controlRow}>
               <span>Activity</span>
-              <select
-                className={settingsUi.select}
+              <Select
+                label="Activity"
                 value={options.activityType}
-                onChange={(e) => set({ activityType: e.currentTarget.value as DiscordPresenceOptions['activityType'] })}
-              >
-                {ACTIVITY_TYPES.map((t) => (
-                  <option key={t.value} value={t.value}>
-                    {t.label}
-                  </option>
-                ))}
-              </select>
+                options={ACTIVITY_TYPES}
+                onChange={(activityType) => set({ activityType })}
+              />
             </label>
             <label className={settingsUi.controlRow}>
               <span>Name</span>
               <input
                 className={settingsUi.input}
-                placeholder="BitChord"
+                placeholder="BASA"
                 value={options.activityName}
                 onChange={(e) => set({ activityName: e.currentTarget.value })}
               />
             </label>
             <label className={settingsUi.controlRow}>
               <span>Status</span>
-              <select
-                className={settingsUi.select}
-                value={options.status}
-                onChange={(e) => set({ status: e.currentTarget.value as DiscordPresenceOptions['status'] })}
-              >
-                {STATUSES.map((s) => (
-                  <option key={s.value} value={s.value}>
-                    {s.label}
-                  </option>
-                ))}
-              </select>
+              <Select label="Status" value={options.status} options={STATUSES} onChange={(status) => set({ status })} />
             </label>
             <Toggle
               label="Lead with the song"
@@ -250,13 +234,13 @@ export function DiscordSettings() {
                 />
               </label>
             )}
-            <Toggle label="BitChord button" checked={options.button2Visible} onChange={(v) => set({ button2Visible: v })} />
+            <Toggle label="BASA button" checked={options.button2Visible} onChange={(v) => set({ button2Visible: v })} />
             {options.button2Visible && (
               <label className={settingsUi.controlRow}>
-                <span>BitChord button text</span>
+                <span>BASA button text</span>
                 <input
                   className={settingsUi.input}
-                  placeholder="Visit BitChord"
+                  placeholder="Visit BASA"
                   value={options.button2Text}
                   onChange={(e) => set({ button2Text: e.currentTarget.value })}
                 />
