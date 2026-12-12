@@ -219,6 +219,7 @@ class BitChordApplication : Application(), SingletonImageLoader.Factory, Configu
                 loader.memoryCache?.clear()
                 loader.diskCache?.clear()
             }
+            com.music.bitchord.data.AppUpdateChecker.cleanupAfterSuccessfulUpdate(this)
         }
         recordInit.join()
         // Deliberately still on the main thread: init registers a lifecycle

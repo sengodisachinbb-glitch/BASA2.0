@@ -1,9 +1,12 @@
 package com.music.bitchord.data
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.content.pm.Signature
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -49,6 +52,7 @@ object AppUpdateChecker {
         val apkSize: Long? = null,
         /** The release's own Markdown body, shown as this update's "what's new". */
         val notes: String?,
+        val apkFileName: String? = null,
     )
 
     internal data class UpdateAsset(
@@ -59,6 +63,81 @@ object AppUpdateChecker {
     )
 
     const val CACHE_SUBDIR = "updates"
+    private const val PREFS_NAME = "basa_update_state"
+    private const val PREF_INCOMPAT_VERSION = "incompat_version"
+    private const val PREF_INCOMPAT_SHA256 = "incompat_sha256"
+    private const val PREF_INCOMPAT_APK_URL = "incompat_apk_url"
+    private const val PREF_INCOMPAT_RELEASE_URL = "incompat_release_url"
+    private const val PREF_INCOMPAT_APK_NAME = "incompat_apk_name"
+    private const val PREF_INCOMPAT_INSTALLED_CERTS = "incompat_installed_certs"
+    private const val PREF_INCOMPAT_INCOMING_CERTS = "incompat_incoming_certs"
+    private const val PREF_DISMISSED_MIGRATION_KEY = "dismissed_migration_key"
+
+    enum class FailureReason {
+        TRANSIENT,
+        INSTALL_PERMISSION,
+        INSTALL_CANCELLED,
+        INSTALL_FAILED,
+        INCOMPATIBLE_UPDATE,
+    }
+
+    internal data class SigningIdentity(
+        val currentSigners: Set<String>,
+        val lineageHistory: List<String>,
+        val hasMultipleSigners: Boolean,
+    )
+
+    internal data class IncompatibleRecord(
+        val version: String,
+        val apkSha256: String,
+        val apkUrl: String?,
+        val releaseUrl: String,
+        val apkFileName: String?,
+        val installedDigests: Set<String>,
+        val incomingDigests: Set<String>,
+    ) {
+        fun matches(
+            candidateVersion: String,
+            candidateSha256: String?,
+            currentInstalledDigests: Set<String>,
+        ): Boolean {
+            if (installedDigests.isEmpty() || currentInstalledDigests.isEmpty()) return false
+            if (installedDigests != currentInstalledDigests) return false
+            if (version != candidateVersion) return false
+            if (apkSha256.isNotEmpty() && !candidateSha256.isNullOrBlank()) {
+                return apkSha256.equals(candidateSha256, ignoreCase = true)
+            }
+            return true
+        }
+
+        fun toMigrationState(): DownloadState.MigrationRequired =
+            DownloadState.MigrationRequired(
+                version = version,
+                installedDigests = installedDigests,
+                incomingDigests = incomingDigests,
+                apkUrl = apkUrl,
+                releaseUrl = releaseUrl,
+                apkFileName = apkFileName,
+            )
+    }
+
+    internal sealed interface VerificationResult {
+        data object Compatible : VerificationResult
+        data class SigningMismatch(
+            val installedDigests: Set<String>,
+            val incomingDigests: Set<String>,
+        ) : VerificationResult
+
+        data class Invalid(
+            val message: String,
+            val reason: FailureReason,
+        ) : VerificationResult
+    }
+
+    sealed interface InstallLaunchResult {
+        data class Launch(val intent: Intent) : InstallLaunchResult
+        data object Blocked : InstallLaunchResult
+    }
 
     fun getReleaseApiUrl(): String? {
         val repo = com.music.bitchord.data.settings.AppSettings.getEffectiveUpdateRepo()
@@ -78,7 +157,20 @@ object AppUpdateChecker {
         data object Idle : DownloadState
         data class Downloading(val fraction: Float) : DownloadState
         data class Ready(val file: File) : DownloadState
-        data class Failed(val message: String) : DownloadState
+        data class Failed(
+            val message: String,
+            val reason: FailureReason = FailureReason.TRANSIENT,
+            val cachedFile: File? = null,
+        ) : DownloadState
+
+        data class MigrationRequired(
+            val version: String,
+            val installedDigests: Set<String>,
+            val incomingDigests: Set<String>,
+            val apkUrl: String?,
+            val releaseUrl: String,
+            val apkFileName: String?,
+        ) : DownloadState
     }
 
     private val _download = MutableStateFlow<DownloadState>(DownloadState.Idle)
@@ -124,21 +216,57 @@ object AppUpdateChecker {
             val notes = sanitizeWhatsNew(rawNotes)
             val latest = tag.removePrefix("v")
             if (isNewer(latest, BuildConfig.VERSION_NAME) && asset != null) {
-                _available.value = UpdateInfo(
+                val info = UpdateInfo(
                     version = latest,
                     releaseUrl = url,
                     apkUrl = asset.url,
                     apkSha256 = asset.sha256,
                     apkSize = asset.size,
                     notes = notes,
+                    apkFileName = asset.name,
                 )
-                if (context != null && !AppUpdateService.isRunning) {
-                    val dir = File(context.cacheDir, CACHE_SUBDIR)
-                    val target = File(dir, "basa-$latest.apk")
-                    val readyMarker = File(dir, "basa-$latest.apk.ready")
-                    if (target.exists() && readyMarker.exists() && target.length() > 0) {
-                        _download.value = DownloadState.Ready(target)
+                _available.value = info
+                if (context != null) {
+                    clearIncompatibleIfResolved(context, BuildConfig.VERSION_NAME)
+                    val migration = restoreIncompatibleIfMatches(context, info)
+                    if (migration != null) {
+                        _download.value = migration
+                    } else if (!AppUpdateService.isRunning) {
+                        val dir = File(context.cacheDir, CACHE_SUBDIR)
+                        val target = File(dir, "basa-$latest.apk")
+                        val readyMarker = File(dir, "basa-$latest.apk.ready")
+                        if (target.exists() && readyMarker.exists() && target.length() > 0) {
+                            when (val verified = verifyDownloadedApkDetailed(context, target)) {
+                                VerificationResult.Compatible -> {
+                                    _download.value = DownloadState.Ready(target)
+                                }
+                                is VerificationResult.SigningMismatch -> {
+                                    recordIncompatibleUpdate(
+                                        context = context,
+                                        version = latest,
+                                        apkSha256 = asset.sha256,
+                                        apkUrl = asset.url,
+                                        releaseUrl = url,
+                                        apkFileName = asset.name,
+                                        installedDigests = verified.installedDigests,
+                                        incomingDigests = verified.incomingDigests,
+                                    )
+                                }
+                                is VerificationResult.Invalid -> {
+                                    target.delete()
+                                    readyMarker.delete()
+                                }
+                            }
+                        }
                     }
+                }
+            } else {
+                _available.value = null
+                if (!AppUpdateService.isRunning && _download.value !is DownloadState.Downloading) {
+                    _download.value = DownloadState.Idle
+                }
+                if (context != null) {
+                    cleanupAlreadyInstalledState(context)
                 }
             }
         }
@@ -276,30 +404,111 @@ object AppUpdateChecker {
     }
 
     /**
-     * Wipes any APK left over from an old run. Preserves an in-progress or completed
-     * download matching the current available version so background updates survive restarts.
+     * Wipes any APK left over from an old run or already-installed version.
+     * Preserves a valid downloaded update matching the latest available newer version
+     * so background downloads survive process restarts cleanly.
      */
     suspend fun clearCache(context: Context) = withContext(Dispatchers.IO) {
         if (AppUpdateService.isRunning) return@withContext
         val dir = File(context.cacheDir, CACHE_SUBDIR)
         val files = dir.listFiles() ?: return@withContext
         val latest = _available.value?.version
+        val keepVersion = latest?.takeIf { isNewer(it, BuildConfig.VERSION_NAME) }
         for (file in files) {
-            if (latest != null && file.name == "basa-$latest.apk" && file.length() > 0) {
-                val marker = File(dir, "basa-$latest.apk.ready")
-                if (marker.exists()) {
-                    if (verifyDownloadedApk(context, file) == null) {
-                        _download.value = DownloadState.Ready(file)
-                        continue
-                    } else {
-                        marker.delete()
-                    }
-                }
-            }
-            if (latest != null && file.name == "basa-$latest.apk.ready") {
+            val fileVersion = parseCachedVersionFromFilename(file.name)
+            val matchesKeepVersion = keepVersion != null && fileVersion == keepVersion
+            if (!matchesKeepVersion) {
+                file.delete()
                 continue
             }
-            file.delete()
+            if (file.name == "basa-$keepVersion.apk") {
+                val marker = File(dir, "basa-$keepVersion.apk.ready")
+                if (file.length() > 0L && marker.exists()) {
+                    when (val verified = verifyDownloadedApkDetailed(context, file)) {
+                        VerificationResult.Compatible -> {
+                            _download.value = DownloadState.Ready(file)
+                            continue
+                        }
+                        is VerificationResult.SigningMismatch -> {
+                            val info = _available.value
+                            recordIncompatibleUpdate(
+                                context = context,
+                                version = keepVersion,
+                                apkSha256 = info?.apkSha256,
+                                apkUrl = info?.apkUrl,
+                                releaseUrl = info?.releaseUrl.orEmpty(),
+                                apkFileName = info?.apkFileName,
+                                installedDigests = verified.installedDigests,
+                                incomingDigests = verified.incomingDigests,
+                            )
+                            continue
+                        }
+                        is VerificationResult.Invalid -> {
+                            marker.delete()
+                            file.delete()
+                        }
+                    }
+                } else {
+                    marker.delete()
+                    file.delete()
+                }
+            } else if (file.name == "basa-$keepVersion.apk.ready") {
+                val apkFile = File(dir, "basa-$keepVersion.apk")
+                if (!apkFile.exists() || apkFile.length() <= 0L) {
+                    file.delete()
+                }
+            } else if (file.name == "basa-$keepVersion.apk.part") {
+                // Keep partial download only when its version is still newer and not already incompatible.
+                val currentDownload = _download.value
+                if (currentDownload is DownloadState.MigrationRequired) {
+                    file.delete()
+                }
+            } else {
+                file.delete()
+            }
+        }
+    }
+
+    /**
+     * Called when resuming to foreground or after an update completes so any
+     * stale notice/notification for the already-installed version is dismissed.
+     */
+    fun syncWithInstalledVersion(context: Context) {
+        val currentAvailable = _available.value
+        if (currentAvailable != null && !isNewer(currentAvailable.version, BuildConfig.VERSION_NAME)) {
+            cleanupAlreadyInstalledState(context)
+            return
+        }
+        clearIncompatibleIfResolved(context, BuildConfig.VERSION_NAME)
+        val ready = _download.value as? DownloadState.Ready
+        if (ready != null && (!ready.file.exists() || ready.file.length() <= 0L)) {
+            File(ready.file.parentFile, "${ready.file.name}.ready").delete()
+            _download.value = DownloadState.Idle
+        }
+    }
+
+    /**
+     * Called on first launch of a higher versionCode so leftover installer APKs,
+     * notifications, and prior migration warnings are cleaned up automatically.
+     */
+    fun cleanupAfterSuccessfulUpdate(context: Context) {
+        cleanupAlreadyInstalledState(context)
+        prefs(context).edit().clear().apply()
+    }
+
+    private fun cleanupAlreadyInstalledState(context: Context) {
+        _available.value = null
+        if (!AppUpdateService.isRunning && _download.value !is DownloadState.Downloading) {
+            _download.value = DownloadState.Idle
+        }
+        AppUpdateService.cancelNotification(context)
+        val dir = File(context.cacheDir, CACHE_SUBDIR)
+        runCatching {
+            dir.listFiles()?.forEach { file ->
+                if (!AppUpdateService.isRunning) {
+                    file.delete()
+                }
+            }
         }
     }
 
@@ -395,7 +604,20 @@ object AppUpdateChecker {
      */
     fun startDownload(context: Context) {
         val info = _available.value ?: return
+        if (!isNewer(info.version, BuildConfig.VERSION_NAME)) {
+            cleanupAlreadyInstalledState(context)
+            return
+        }
+        val currentState = _download.value
+        if (currentState is DownloadState.MigrationRequired && currentState.version == info.version) {
+            return
+        }
+        restoreIncompatibleIfMatches(context, info)?.let { migration ->
+            _download.value = migration
+            return
+        }
         val url = info.apkUrl ?: return
+        if (AppUpdateService.isRunning) return
         downloadCancelled = false
         _download.value = DownloadState.Downloading(0f)
         val intent = Intent(context, AppUpdateService::class.java).apply {
@@ -433,26 +655,151 @@ object AppUpdateChecker {
         _download.value = DownloadState.Idle
     }
 
+    /** Returns whether Android allows BASA to request package installation. */
+    fun canRequestPackageInstalls(context: Context): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()
+
+    /** Builds the Intent to open Android's "Install unknown apps" permission screen for BASA. */
+    fun getInstallPermissionIntent(context: Context): Intent =
+        Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+            .setData(Uri.parse("package:${context.packageName}"))
+
     /**
      * Builds the Intent to hand a downloaded APK to the system package installer.
+     * Pass [forActivityResult] = true when launching from an ActivityResultLauncher
+     * so Android returns [Activity.RESULT_OK] / [Activity.RESULT_CANCELED] reliably.
      */
-    fun getInstallIntent(context: Context, file: File): Intent {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !context.packageManager.canRequestPackageInstalls()
-        ) {
-            return Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
-                .setData(Uri.parse("package:${context.packageName}"))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    @JvmOverloads
+    fun getInstallIntent(context: Context, file: File, forActivityResult: Boolean = false): Intent {
+        if (!canRequestPackageInstalls(context)) {
+            return getInstallPermissionIntent(context).apply {
+                if (!forActivityResult) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         return Intent(Intent.ACTION_INSTALL_PACKAGE)
             .setDataAndType(uri, "application/vnd.android.package-archive")
             .putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
             .putExtra(Intent.EXTRA_RETURN_RESULT, true)
-            .addFlags(
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                    Intent.FLAG_ACTIVITY_NEW_TASK,
+            .apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (!forActivityResult) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+    }
+
+    /**
+     * Validates [file] and returns a launchable installer Intent for ActivityResult-based
+     * installation, or transitions state to [DownloadState.MigrationRequired] / [DownloadState.Failed]
+     * when blocked. Preserves [file] on permission denial or user cancellation.
+     */
+    fun prepareInstallIntent(
+        context: Context,
+        file: File,
+        forActivityResult: Boolean = true,
+    ): InstallLaunchResult {
+        if (!canRequestPackageInstalls(context)) {
+            _download.value = DownloadState.Failed(
+                message = "Allow \"Install unknown apps\" for BASA in Settings, then try installing again.",
+                reason = FailureReason.INSTALL_PERMISSION,
+                cachedFile = file,
             )
+            return InstallLaunchResult.Blocked
+        }
+        when (val result = verifyDownloadedApkDetailed(context, file)) {
+            VerificationResult.Compatible -> {
+                _download.value = DownloadState.Ready(file)
+                return InstallLaunchResult.Launch(getInstallIntent(context, file, forActivityResult))
+            }
+            is VerificationResult.SigningMismatch -> {
+                val info = _available.value
+                recordIncompatibleUpdate(
+                    context = context,
+                    version = info?.version ?: parseCachedVersionFromFilename(file.name).orEmpty(),
+                    apkSha256 = info?.apkSha256,
+                    apkUrl = info?.apkUrl,
+                    releaseUrl = info?.releaseUrl.orEmpty(),
+                    apkFileName = info?.apkFileName,
+                    installedDigests = result.installedDigests,
+                    incomingDigests = result.incomingDigests,
+                )
+                return InstallLaunchResult.Blocked
+            }
+            is VerificationResult.Invalid -> {
+                file.delete()
+                File(file.parentFile, "${file.name}.ready").delete()
+                _download.value = DownloadState.Failed(result.message, result.reason)
+                return InstallLaunchResult.Blocked
+            }
+        }
+    }
+
+    /** Updates state when the user denied "Install unknown apps" permission, keeping [file] cached. */
+    fun onInstallPermissionDenied(file: File) {
+        _download.value = DownloadState.Failed(
+            message = "Install permission was denied. Allow \"Install unknown apps\" for BASA in Settings to install this update.",
+            reason = FailureReason.INSTALL_PERMISSION,
+            cachedFile = file,
+        )
+    }
+
+    /**
+     * Processes the result from Android's system package installer launched via ActivityResultLauncher.
+     * Returns true if installation succeeded and the update UI should close.
+     */
+    fun onPackageInstallerResult(context: Context, file: File, resultCode: Int): Boolean {
+        return when (resultCode) {
+            Activity.RESULT_OK -> {
+                cleanupAfterSuccessfulUpdate(context)
+                true
+            }
+            Activity.RESULT_CANCELED -> {
+                if (file.exists() && file.length() > 0L) {
+                    _download.value = DownloadState.Failed(
+                        message = "Installation was cancelled. Your downloaded update is still ready to install.",
+                        reason = FailureReason.INSTALL_CANCELLED,
+                        cachedFile = file,
+                    )
+                } else {
+                    _download.value = DownloadState.Failed(
+                        message = "Installation was cancelled.",
+                        reason = FailureReason.TRANSIENT,
+                    )
+                }
+                false
+            }
+            else -> {
+                if (file.exists() && file.length() > 0L) {
+                    when (val recheck = verifyDownloadedApkDetailed(context, file)) {
+                        is VerificationResult.SigningMismatch -> {
+                            val info = _available.value
+                            recordIncompatibleUpdate(
+                                context = context,
+                                version = info?.version ?: parseCachedVersionFromFilename(file.name).orEmpty(),
+                                apkSha256 = info?.apkSha256,
+                                apkUrl = info?.apkUrl,
+                                releaseUrl = info?.releaseUrl.orEmpty(),
+                                apkFileName = info?.apkFileName,
+                                installedDigests = recheck.installedDigests,
+                                incomingDigests = recheck.incomingDigests,
+                            )
+                        }
+                        else -> {
+                            _download.value = DownloadState.Failed(
+                                message = "The Android package installer could not finish the update (code $resultCode). You can retry installing or re-download.",
+                                reason = FailureReason.INSTALL_FAILED,
+                                cachedFile = file,
+                            )
+                        }
+                    }
+                } else {
+                    _download.value = DownloadState.Failed(
+                        message = "The Android package installer could not finish the update (code $resultCode).",
+                        reason = FailureReason.TRANSIENT,
+                    )
+                }
+                false
+            }
+        }
     }
 
     /**
@@ -460,49 +807,54 @@ object AppUpdateChecker {
      * versionCode monotonicity, and signing certificate compatibility.
      */
     fun installApk(context: Context, file: File) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !context.packageManager.canRequestPackageInstalls()
-        ) {
+        if (!canRequestPackageInstalls(context)) {
             val opened = runCatching {
                 context.startActivity(
-                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
-                        .setData(Uri.parse("package:${context.packageName}"))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    getInstallPermissionIntent(context).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 )
             }.isSuccess
             if (!opened) {
                 _download.value = DownloadState.Failed(
-                    "Enable \"Install unknown apps\" permission for BASA to install updates.",
+                    message = "Enable \"Install unknown apps\" permission for BASA to install updates.",
+                    reason = FailureReason.INSTALL_PERMISSION,
+                    cachedFile = file,
                 )
             }
             return
         }
-        val compatibilityError = verifyDownloadedApk(context, file)
-        if (compatibilityError != null) {
-            file.delete()
-            File(file.parentFile, "${file.name}.ready").delete()
-            _download.value = DownloadState.Failed(compatibilityError)
-            return
-        }
-        val started = runCatching {
-            val intent = getInstallIntent(context, file)
-            context.startActivity(intent)
-        }
-        if (started.isFailure) {
-            _download.value = DownloadState.Failed(
-                started.exceptionOrNull()?.message ?: "Unable to open the system package installer.",
-            )
+        when (val result = prepareInstallIntent(context, file, forActivityResult = false)) {
+            is InstallLaunchResult.Launch -> {
+                val started = runCatching { context.startActivity(result.intent) }
+                if (started.isFailure) {
+                    _download.value = DownloadState.Failed(
+                        message = started.exceptionOrNull()?.message ?: "Unable to open the system package installer.",
+                        reason = FailureReason.INSTALL_FAILED,
+                        cachedFile = file,
+                    )
+                }
+            }
+            InstallLaunchResult.Blocked -> Unit
         }
     }
 
     /**
-     * Validates that [file] is a readable APK matching the installed package ID,
-     * has a non-downgrading versionCode, and shares at least one signing certificate
-     * SHA-256 digest with the currently installed app. Returns null if compatible.
+     * Validates [file] against installed package ID, monotonic versionCode, and
+     * Android signing identity / v3 lineage compatibility. Returns null if compatible.
      */
-    internal fun verifyDownloadedApk(context: Context, file: File): String? {
+    internal fun verifyDownloadedApk(context: Context, file: File): String? =
+        when (val result = verifyDownloadedApkDetailed(context, file)) {
+            VerificationResult.Compatible -> null
+            is VerificationResult.SigningMismatch ->
+                "Update signing certificate does not match the installed app. Back up your data, uninstall this build, and install the new release manually."
+            is VerificationResult.Invalid -> result.message
+        }
+
+    internal fun verifyDownloadedApkDetailed(context: Context, file: File): VerificationResult {
         if (!file.exists() || file.length() <= 0L) {
-            return "Downloaded APK file is missing or empty."
+            return VerificationResult.Invalid(
+                message = "Downloaded APK file is missing or empty.",
+                reason = FailureReason.TRANSIENT,
+            )
         }
         val pm = context.packageManager
         @Suppress("DEPRECATION")
@@ -513,45 +865,97 @@ object AppUpdateChecker {
         }
         val archive = runCatching { pm.getPackageArchiveInfo(file.absolutePath, signingFlag) }.getOrNull()
         if (!isExpectedPackage(archive?.packageName, context.packageName)) {
-            return "Downloaded APK is not ${context.packageName}."
+            return VerificationResult.Invalid(
+                message = "Downloaded APK is not ${context.packageName}.",
+                reason = FailureReason.INCOMPATIBLE_UPDATE,
+            )
         }
         val installed = runCatching { pm.getPackageInfo(context.packageName, signingFlag) }.getOrNull()
         if (installed != null) {
             val archiveCode = PackageInfoCompat.getLongVersionCode(archive!!)
             val installedCode = PackageInfoCompat.getLongVersionCode(installed)
             if (!isCompatibleVersionCode(archiveCode, installedCode)) {
-                return "Downloaded update (versionCode $archiveCode) is older than the installed version ($installedCode)."
+                return VerificationResult.Invalid(
+                    message = "Downloaded update (versionCode $archiveCode) is older than the installed version ($installedCode).",
+                    reason = FailureReason.INCOMPATIBLE_UPDATE,
+                )
             }
-            val archiveCerts = signingCertificateDigests(archive)
-            val installedCerts = signingCertificateDigests(installed)
-            if (!hasMatchingSigningCertificate(archiveCerts, installedCerts)) {
-                return "Update signing certificate does not match the installed app. Back up your data, uninstall this build, and install the new release manually."
+            val installedIdentity = signingIdentity(installed)
+            val archiveIdentity = signingIdentity(archive)
+            if (!isSigningCompatible(
+                    installed = installedIdentity,
+                    archive = archiveIdentity,
+                    supportsLineage = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P,
+                )
+            ) {
+                return VerificationResult.SigningMismatch(
+                    installedDigests = installedIdentity.currentSigners,
+                    incomingDigests = archiveIdentity.currentSigners,
+                )
             }
         }
-        return null
+        return VerificationResult.Compatible
     }
 
-    internal fun signingCertificateDigests(info: PackageInfo?): Set<String> {
-        if (info == null) return emptySet()
-        val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val signingInfo = info.signingInfo ?: return emptySet()
-            if (signingInfo.hasMultipleSigners()) {
-                signingInfo.apkContentsSigners
-            } else {
-                signingInfo.signingCertificateHistory
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            info.signatures
-        } ?: return emptySet()
+    internal fun signingIdentity(info: PackageInfo?): SigningIdentity {
+        if (info == null) return SigningIdentity(emptySet(), emptyList(), hasMultipleSigners = false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = info.signingInfo
+                ?: return SigningIdentity(emptySet(), emptyList(), hasMultipleSigners = false)
+            val multiple = signingInfo.hasMultipleSigners()
+            val current = signingInfo.apkContentsSigners.toSha256List()
+            val history = if (multiple) emptyList() else signingInfo.signingCertificateHistory.toSha256List()
+            return SigningIdentity(
+                currentSigners = current.toSet(),
+                lineageHistory = if (history.isNotEmpty()) history else current,
+                hasMultipleSigners = multiple,
+            )
+        }
+        @Suppress("DEPRECATION")
+        val legacy = info.signatures.toSha256List()
+        return SigningIdentity(
+            currentSigners = legacy.toSet(),
+            lineageHistory = legacy,
+            hasMultipleSigners = legacy.size > 1,
+        )
+    }
 
-        return signatures.mapNotNull { sig ->
+    private fun Array<Signature>?.toSha256List(): List<String> =
+        this?.mapNotNull { sig ->
             runCatching {
                 MessageDigest.getInstance("SHA-256")
                     .digest(sig.toByteArray())
                     .joinToString("") { "%02x".format(Locale.ROOT, it) }
             }.getOrNull()
-        }.toSet()
+        }.orEmpty()
+
+    internal fun signingCertificateDigests(info: PackageInfo?): Set<String> =
+        signingIdentity(info).currentSigners
+
+    /**
+     * Checks whether [archive] can upgrade [installed] under Android PackageManager rules:
+     * - Multiple signers require exact certificate set equality.
+     * - Single signer matches directly when [installed] and [archive] share the active signer.
+     * - On Android 9+ ([supportsLineage] == true), also accepts a valid v3/v3.1
+     *   SigningCertificateLineage where [archive.lineageHistory] chains cleanly from
+     *   [installed]'s active signer up to [archive]'s active signer.
+     */
+    internal fun isSigningCompatible(
+        installed: SigningIdentity,
+        archive: SigningIdentity,
+        supportsLineage: Boolean = true,
+    ): Boolean {
+        if (installed.currentSigners.isEmpty() || archive.currentSigners.isEmpty()) return false
+        if (installed.hasMultipleSigners || archive.hasMultipleSigners) {
+            return installed.currentSigners == archive.currentSigners
+        }
+        val installedActive = installed.currentSigners.singleOrNull() ?: return false
+        val archiveActive = archive.currentSigners.singleOrNull() ?: return false
+        if (installedActive == archiveActive) return true
+        if (!supportsLineage) return false
+        return archive.lineageHistory.size > 1 &&
+            archive.lineageHistory.last() == archiveActive &&
+            installedActive in archive.lineageHistory
     }
 
     /** Whether [archiveDigests] and [installedDigests] share at least one signing certificate SHA-256. */
@@ -561,6 +965,150 @@ object AppUpdateChecker {
     ): Boolean = archiveDigests.isNotEmpty() &&
         installedDigests.isNotEmpty() &&
         archiveDigests.any { it in installedDigests }
+
+    internal fun recordIncompatibleUpdate(
+        context: Context,
+        version: String,
+        apkSha256: String?,
+        apkUrl: String?,
+        releaseUrl: String,
+        apkFileName: String?,
+        installedDigests: Set<String>,
+        incomingDigests: Set<String>,
+    ) {
+        val migration = DownloadState.MigrationRequired(
+            version = version,
+            installedDigests = installedDigests,
+            incomingDigests = incomingDigests,
+            apkUrl = apkUrl,
+            releaseUrl = releaseUrl,
+            apkFileName = apkFileName,
+        )
+        prefs(context).edit()
+            .putString(PREF_INCOMPAT_VERSION, version)
+            .putString(PREF_INCOMPAT_SHA256, apkSha256.orEmpty())
+            .putString(PREF_INCOMPAT_APK_URL, apkUrl)
+            .putString(PREF_INCOMPAT_RELEASE_URL, releaseUrl)
+            .putString(PREF_INCOMPAT_APK_NAME, apkFileName)
+            .putString(PREF_INCOMPAT_INSTALLED_CERTS, installedDigests.sorted().joinToString(","))
+            .putString(PREF_INCOMPAT_INCOMING_CERTS, incomingDigests.sorted().joinToString(","))
+            .apply()
+
+        val dir = File(context.cacheDir, CACHE_SUBDIR)
+        runCatching { dir.listFiles()?.forEach { it.delete() } }
+        _download.value = migration
+    }
+
+    internal fun restoreIncompatibleIfMatches(
+        context: Context,
+        info: UpdateInfo,
+    ): DownloadState.MigrationRequired? {
+        val record = readIncompatibleRecord(context) ?: return null
+        val currentInstalled = installedSigningDigests(context)
+        if (!record.matches(info.version, info.apkSha256, currentInstalled)) {
+            return null
+        }
+        return record.copy(
+            apkUrl = info.apkUrl ?: record.apkUrl,
+            releaseUrl = info.releaseUrl.ifBlank { record.releaseUrl },
+            apkFileName = info.apkFileName ?: record.apkFileName,
+        ).toMigrationState()
+    }
+
+    internal fun isMigrationPromptSuppressed(
+        context: Context,
+        migration: DownloadState.MigrationRequired,
+    ): Boolean {
+        val stored = prefs(context).getString(PREF_DISMISSED_MIGRATION_KEY, null) ?: return false
+        return stored == migrationKey(migration.version, migration.installedDigests)
+    }
+
+    fun suppressMigrationAutoPopup(
+        context: Context,
+        migration: DownloadState.MigrationRequired,
+    ) {
+        prefs(context).edit()
+            .putString(PREF_DISMISSED_MIGRATION_KEY, migrationKey(migration.version, migration.installedDigests))
+            .apply()
+    }
+
+    private fun clearIncompatibleIfResolved(context: Context, installedVersion: String) {
+        val record = readIncompatibleRecord(context) ?: return
+        val currentInstalled = installedSigningDigests(context)
+        val versionInstalled = !isNewer(record.version, installedVersion)
+        val certChanged = currentInstalled.isNotEmpty() &&
+            record.installedDigests.isNotEmpty() &&
+            currentInstalled != record.installedDigests
+        if (versionInstalled || certChanged) {
+            prefs(context).edit()
+                .remove(PREF_INCOMPAT_VERSION)
+                .remove(PREF_INCOMPAT_SHA256)
+                .remove(PREF_INCOMPAT_APK_URL)
+                .remove(PREF_INCOMPAT_RELEASE_URL)
+                .remove(PREF_INCOMPAT_APK_NAME)
+                .remove(PREF_INCOMPAT_INSTALLED_CERTS)
+                .remove(PREF_INCOMPAT_INCOMING_CERTS)
+                .remove(PREF_DISMISSED_MIGRATION_KEY)
+                .apply()
+        }
+    }
+
+    private fun readIncompatibleRecord(context: Context): IncompatibleRecord? {
+        val p = prefs(context)
+        val version = p.getString(PREF_INCOMPAT_VERSION, null)?.takeIf { it.isNotBlank() } ?: return null
+        val installed = p.getString(PREF_INCOMPAT_INSTALLED_CERTS, null)
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.toSet()
+            .orEmpty()
+        if (installed.isEmpty()) return null
+        val incoming = p.getString(PREF_INCOMPAT_INCOMING_CERTS, null)
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.toSet()
+            .orEmpty()
+        return IncompatibleRecord(
+            version = version,
+            apkSha256 = p.getString(PREF_INCOMPAT_SHA256, null).orEmpty(),
+            apkUrl = p.getString(PREF_INCOMPAT_APK_URL, null),
+            releaseUrl = p.getString(PREF_INCOMPAT_RELEASE_URL, null).orEmpty(),
+            apkFileName = p.getString(PREF_INCOMPAT_APK_NAME, null),
+            installedDigests = installed,
+            incomingDigests = incoming,
+        )
+    }
+
+    private fun installedSigningDigests(context: Context): Set<String> {
+        @Suppress("DEPRECATION")
+        val signingFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        val installed = runCatching { context.packageManager.getPackageInfo(context.packageName, signingFlag) }.getOrNull()
+        return signingIdentity(installed).currentSigners
+    }
+
+    private fun migrationKey(version: String, installedDigests: Set<String>): String =
+        "$version:${installedDigests.sorted().joinToString(",")}"
+
+    private fun prefs(context: Context): SharedPreferences =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    internal fun parseCachedVersionFromFilename(fileName: String): String? {
+        if (!fileName.startsWith("basa-")) return null
+        val rest = fileName.removePrefix("basa-")
+        return when {
+            rest.endsWith(".apk.ready") -> rest.removeSuffix(".apk.ready")
+            rest.endsWith(".apk.part") -> rest.removeSuffix(".apk.part")
+            rest.endsWith(".apk") -> rest.removeSuffix(".apk")
+            else -> null
+        }?.takeIf { it.isNotEmpty() }
+    }
+
+    internal fun isVersionNewer(latest: String, current: String): Boolean = isNewer(latest, current)
 
     /** Whether [archiveVersionCode] can update [installedVersionCode] without a downgrade. */
     internal fun isCompatibleVersionCode(archiveVersionCode: Long, installedVersionCode: Long): Boolean =

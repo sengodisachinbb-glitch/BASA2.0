@@ -18,10 +18,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.Request
 import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -85,6 +85,15 @@ class AppUpdateService : Service() {
         return START_NOT_STICKY
     }
 
+    private sealed interface DownloadAttemptOutcome {
+        data object Completed : DownloadAttemptOutcome
+        data object Cancelled : DownloadAttemptOutcome
+        data class MigrationRequired(
+            val installedDigests: Set<String>,
+            val incomingDigests: Set<String>,
+        ) : DownloadAttemptOutcome
+    }
+
     private fun startDownload(url: String, version: String, expectedSha256: String?, expectedSize: Long?) {
         if (downloadJob?.isActive == true) return
 
@@ -98,103 +107,118 @@ class AppUpdateService : Service() {
             val readyMarker = File(dir, "basa-$version.apk.ready")
             val partFile = File(dir, "basa-$version.apk.part")
 
-            // Clean up any old partial / leftover files
+            // Clean up any stale files from other versions while keeping a resumable .part for this version.
             dir.listFiles()?.forEach { file ->
                 if (file.name != partFile.name) file.delete()
             }
 
-            AppUpdateChecker.setDownloadState(AppUpdateChecker.DownloadState.Downloading(0f))
+            val initialFraction = if (expectedSize != null && expectedSize > 0 && partFile.exists()) {
+                (partFile.length().toFloat() / expectedSize).coerceIn(0f, 0.99f)
+            } else {
+                0f
+            }
+            AppUpdateChecker.setDownloadState(AppUpdateChecker.DownloadState.Downloading(initialFraction))
 
-            var lastNotificationTime = 0L
-            var lastReportedFraction = -1f
-
-            val success = runCatching {
-                val request = Request.Builder().url(url).build()
-                val digest = MessageDigest.getInstance("SHA-256")
-                var readTotal = 0L
-                Http.client.newCall(request).execute().use { response ->
-                    check(response.isSuccessful) { "Download failed: HTTP ${response.code}" }
-                    val body = response.body ?: error("Empty download body")
-                    val total = body.contentLength().takeIf { it > 0 } ?: expectedSize ?: -1L
-
-                    body.byteStream().use { input ->
-                        partFile.outputStream().use { output ->
-                            val buffer = ByteArray(64 * 1024)
-
-                            while (isActive) {
-                                if (AppUpdateChecker.isDownloadCancelled()) {
-                                    partFile.delete()
-                                    AppUpdateChecker.setDownloadState(AppUpdateChecker.DownloadState.Idle)
-                                    return@use
-                                }
-
-                                val read = input.read(buffer)
-                                if (read == -1) break
-                                output.write(buffer, 0, read)
-                                digest.update(buffer, 0, read)
-                                readTotal += read
-
-                                val fraction = if (total > 0) {
-                                    (readTotal.toFloat() / total).coerceIn(0f, 1f)
-                                } else 0f
-
-                                AppUpdateChecker.setDownloadState(
-                                    AppUpdateChecker.DownloadState.Downloading(fraction)
-                                )
-
-                                val now = System.currentTimeMillis()
-                                if (now - lastNotificationTime > 500 || fraction - lastReportedFraction >= 0.02f) {
-                                    lastNotificationTime = now
-                                    lastReportedFraction = fraction
-                                    updateProgressNotification(version, fraction, readTotal, total)
-                                }
+            var outcome: Result<DownloadAttemptOutcome>? = null
+            try {
+                outcome = runCatching {
+                    var lastNotificationTime = 0L
+                    var lastReportedFraction = -1f
+                    downloadAndVerifyHash(
+                        client = Http.client,
+                        url = url,
+                        partFile = partFile,
+                        expectedSha256 = expectedSha256,
+                        expectedSize = expectedSize,
+                        shouldContinue = { downloadJob?.isActive != false && !AppUpdateChecker.isDownloadCancelled() },
+                        onProgress = { fraction, readTotal, total ->
+                            AppUpdateChecker.setDownloadState(AppUpdateChecker.DownloadState.Downloading(fraction))
+                            val now = System.currentTimeMillis()
+                            if (now - lastNotificationTime > 500 || fraction - lastReportedFraction >= 0.02f) {
+                                lastNotificationTime = now
+                                lastReportedFraction = fraction
+                                updateProgressNotification(version, fraction, readTotal, total)
                             }
+                        },
+                    )
+                    if (AppUpdateChecker.isDownloadCancelled()) {
+                        partFile.delete()
+                        return@runCatching DownloadAttemptOutcome.Cancelled
+                    }
+
+                    when (val verified = AppUpdateChecker.verifyDownloadedApkDetailed(this@AppUpdateService, partFile)) {
+                        AppUpdateChecker.VerificationResult.Compatible -> {
+                            if (target.exists()) target.delete()
+                            if (!partFile.renameTo(target)) {
+                                throw DownloadFailureException(
+                                    message = "Failed to finalize downloaded APK.",
+                                    deletePartFile = true,
+                                )
+                            }
+                            runCatching { readyMarker.createNewFile() }
+                            DownloadAttemptOutcome.Completed
+                        }
+                        is AppUpdateChecker.VerificationResult.SigningMismatch -> {
+                            partFile.delete()
+                            DownloadAttemptOutcome.MigrationRequired(
+                                installedDigests = verified.installedDigests,
+                                incomingDigests = verified.incomingDigests,
+                            )
+                        }
+                        is AppUpdateChecker.VerificationResult.Invalid -> {
+                            partFile.delete()
+                            throw DownloadFailureException(
+                                message = verified.message,
+                                reason = verified.reason,
+                                deletePartFile = true,
+                            )
                         }
                     }
                 }
-
-                if (AppUpdateChecker.isDownloadCancelled()) {
-                    partFile.delete()
-                    false
-                } else if (!partFile.exists() || partFile.length() == 0L) {
-                    partFile.delete()
-                    error("Downloaded file is empty")
-                } else {
-                    val actualSha256 = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
-                    val failure = when {
-                        expectedSize != null && readTotal != expectedSize ->
-                            "Downloaded APK size does not match the release"
-                        !expectedSha256.isNullOrBlank() && !expectedSha256.equals(actualSha256, ignoreCase = true) ->
-                            "Downloaded APK failed its SHA-256 check"
-                        else -> AppUpdateChecker.verifyDownloadedApk(this@AppUpdateService, partFile)
-                    }
-                    if (failure != null) {
-                        partFile.delete()
-                        error(failure)
-                    }
-                    if (target.exists()) target.delete()
-                    check(partFile.renameTo(target)) { "Failed to finalize downloaded APK" }
-                    runCatching { readyMarker.createNewFile() }
-                    true
-                }
+            } finally {
+                safeReleaseWakeLock()
+                isRunning = false
             }
 
-            safeReleaseWakeLock()
-            isRunning = false
-
-            if (success.isSuccess && success.getOrNull() == true) {
-                AppUpdateChecker.setDownloadState(AppUpdateChecker.DownloadState.Ready(target))
-                postReadyNotification(version, target)
-                stopForeground(STOP_FOREGROUND_DETACH)
-                stopSelf()
-            } else {
-                if (AppUpdateChecker.isDownloadCancelled()) {
+            val resolved = outcome?.getOrNull()
+            when {
+                AppUpdateChecker.isDownloadCancelled() || resolved is DownloadAttemptOutcome.Cancelled -> {
+                    partFile.delete()
                     AppUpdateChecker.setDownloadState(AppUpdateChecker.DownloadState.Idle)
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
-                } else {
-                    val errorMsg = success.exceptionOrNull()?.message ?: "Download failed"
-                    AppUpdateChecker.setDownloadState(AppUpdateChecker.DownloadState.Failed(errorMsg))
+                }
+                resolved is DownloadAttemptOutcome.Completed -> {
+                    AppUpdateChecker.setDownloadState(AppUpdateChecker.DownloadState.Ready(target))
+                    postReadyNotification(version, target)
+                    stopForeground(STOP_FOREGROUND_DETACH)
+                    stopSelf()
+                }
+                resolved is DownloadAttemptOutcome.MigrationRequired -> {
+                    val info = AppUpdateChecker.available.value
+                    AppUpdateChecker.recordIncompatibleUpdate(
+                        context = this@AppUpdateService,
+                        version = version,
+                        apkSha256 = expectedSha256 ?: info?.apkSha256,
+                        apkUrl = url,
+                        releaseUrl = info?.releaseUrl.orEmpty(),
+                        apkFileName = info?.apkFileName,
+                        installedDigests = resolved.installedDigests,
+                        incomingDigests = resolved.incomingDigests,
+                    )
+                    postMigrationNotification(version)
+                    stopForeground(STOP_FOREGROUND_DETACH)
+                    stopSelf()
+                }
+                else -> {
+                    val error = outcome?.exceptionOrNull()
+                    if (error is DownloadFailureException && error.deletePartFile) {
+                        partFile.delete()
+                    }
+                    val reason = (error as? DownloadFailureException)?.reason
+                        ?: AppUpdateChecker.FailureReason.TRANSIENT
+                    val errorMsg = error?.message?.takeIf { it.isNotBlank() } ?: "Download failed."
+                    AppUpdateChecker.setDownloadState(AppUpdateChecker.DownloadState.Failed(errorMsg, reason))
                     postFailedNotification(version, errorMsg)
                     stopForeground(STOP_FOREGROUND_DETACH)
                     stopSelf()
@@ -271,6 +295,12 @@ class AppUpdateService : Service() {
         runCatching { manager.notify(NOTIFICATION_ID, notification) }
     }
 
+    private fun postMigrationNotification(version: String) {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val notification = buildMigrationNotification(this, version)
+        runCatching { manager.notify(NOTIFICATION_ID, notification) }
+    }
+
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = getSystemService(NotificationManager::class.java) ?: return
@@ -296,11 +326,129 @@ class AppUpdateService : Service() {
         const val EXTRA_SHOW_UPDATE_DIALOG = "extra_show_update_dialog"
 
         private const val CHANNEL_ID = "app_updates"
-        private const val NOTIFICATION_ID = 2001
+        internal const val NOTIFICATION_ID = 2001
+
+        fun cancelNotification(context: Context) {
+            runCatching {
+                context.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+            }
+        }
 
         @Volatile
         var isRunning: Boolean = false
             private set
+
+        internal class DownloadFailureException(
+            message: String,
+            val reason: AppUpdateChecker.FailureReason = AppUpdateChecker.FailureReason.TRANSIENT,
+            val deletePartFile: Boolean = false,
+        ) : IllegalStateException(message)
+
+        internal fun downloadAndVerifyHash(
+            client: okhttp3.OkHttpClient,
+            url: String,
+            partFile: File,
+            expectedSha256: String?,
+            expectedSize: Long?,
+            shouldContinue: () -> Boolean,
+            onProgress: (fraction: Float, readTotal: Long, total: Long) -> Unit,
+            allowRangeRetry: Boolean = true,
+        ) {
+            val existingBytes = partFile.length().takeIf {
+                partFile.exists() && it > 0L && (expectedSize == null || it < expectedSize)
+            } ?: 0L
+
+            val request = Request.Builder()
+                .url(url)
+                .apply {
+                    if (existingBytes > 0L) {
+                        header("Range", "bytes=$existingBytes-")
+                    }
+                }
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (response.code == 416 && existingBytes > 0L && allowRangeRetry) {
+                    partFile.delete()
+                    downloadAndVerifyHash(
+                        client = client,
+                        url = url,
+                        partFile = partFile,
+                        expectedSha256 = expectedSha256,
+                        expectedSize = expectedSize,
+                        shouldContinue = shouldContinue,
+                        onProgress = onProgress,
+                        allowRangeRetry = false,
+                    )
+                    return
+                }
+                if (!response.isSuccessful) {
+                    throw DownloadFailureException(
+                        message = "Download failed: HTTP ${response.code}",
+                        deletePartFile = response.code in 400..499,
+                    )
+                }
+                val body = response.body ?: throw DownloadFailureException("Empty download body")
+                val isPartialAppend = response.code == 206 && existingBytes > 0L
+                val baseOffset = if (isPartialAppend) existingBytes else 0L
+                val contentLen = body.contentLength()
+                val total = when {
+                    contentLen > 0L -> baseOffset + contentLen
+                    expectedSize != null && expectedSize > 0L -> expectedSize
+                    else -> -1L
+                }
+
+                var readTotal = baseOffset
+                body.byteStream().use { input ->
+                    FileOutputStream(partFile, isPartialAppend).use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (shouldContinue()) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            readTotal += read
+                            val fraction = if (total > 0L) (readTotal.toFloat() / total).coerceIn(0f, 1f) else 0f
+                            onProgress(fraction, readTotal, total)
+                        }
+                        output.flush()
+                    }
+                }
+            }
+
+            if (!shouldContinue()) return
+            if (!partFile.exists() || partFile.length() == 0L) {
+                partFile.delete()
+                throw DownloadFailureException("Downloaded file is empty.", deletePartFile = true)
+            }
+            if (expectedSize != null && partFile.length() != expectedSize) {
+                partFile.delete()
+                throw DownloadFailureException(
+                    "Downloaded APK size does not match the release.",
+                    deletePartFile = true,
+                )
+            }
+            val actualSha256 = sha256File(partFile)
+            if (!expectedSha256.isNullOrBlank() && !expectedSha256.equals(actualSha256, ignoreCase = true)) {
+                partFile.delete()
+                throw DownloadFailureException(
+                    "Downloaded APK failed its SHA-256 verification.",
+                    deletePartFile = true,
+                )
+            }
+        }
+
+        internal fun sha256File(file: File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    digest.update(buffer, 0, read)
+                }
+            }
+            return digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+        }
 
         fun buildProgressNotification(
             context: Context,
@@ -394,6 +542,31 @@ class AppUpdateService : Service() {
                 .setSmallIcon(R.drawable.ic_notification_logo)
                 .setContentTitle(context.getString(R.string.update_notification_failed_title))
                 .setContentText(error)
+                .setOngoing(false)
+                .setAutoCancel(true)
+                .setContentIntent(openAppIntent)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .build()
+        }
+
+        fun buildMigrationNotification(
+            context: Context,
+            version: String,
+        ): Notification {
+            val openAppIntent = PendingIntent.getActivity(
+                context,
+                5,
+                context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
+                    putExtra(EXTRA_SHOW_UPDATE_DIALOG, true)
+                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            return NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification_logo)
+                .setContentTitle(context.getString(R.string.update_migration_notification_title, version))
+                .setContentText(context.getString(R.string.update_migration_notification_text))
                 .setOngoing(false)
                 .setAutoCancel(true)
                 .setContentIntent(openAppIntent)

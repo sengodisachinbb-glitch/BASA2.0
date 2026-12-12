@@ -175,6 +175,23 @@
     <string name="update_notification_ready_title" translatable="false">BASA %1$s update ready</string>
     <string name="update_notification_ready_text" translatable="false">Tap to install the update</string>
     <string name="update_notification_failed_title" translatable="false">BASA update failed</string>
+    <string name="update_migration_notification_title" translatable="false">BASA %1$s requires backup &amp; reinstall</string>
+    <string name="update_migration_notification_text" translatable="false">Tap to back up your data before installing manually</string>
+    <string name="update_migration_body" translatable="false">BASA %1$s requires a one-time manual reinstall.</string>
+    <string name="update_migration_explanation" translatable="false">This update uses a different signing certificate from your current build, so Android cannot install it directly in place.</string>
+    <string name="update_migration_what_stays" translatable="false">Saved in backup: settings, listening history, and search history.</string>
+    <string name="update_migration_what_excluded" translatable="false">Not backed up: account logins/credentials and offline song downloads. You will need to sign back in and re-download offline songs after reinstalling.</string>
+    <string name="update_migration_steps_before_backup" translatable="false">Recommended steps:\n1. Back up your data outside the app first.\n2. Download the compatible BASA version.\n3. Uninstall this current build manually, then install the downloaded APK.\n4. Open Settings → Your Data → Import data to restore your backup.</string>
+    <string name="update_migration_steps_after_backup" translatable="false">Next steps:\n1. Tap Download Compatible Version.\n2. Uninstall this current BASA build manually.\n3. Install the downloaded BASA APK.\n4. Open Settings → Your Data → Import data to restore your backup.</string>
+    <string name="back_up_data" translatable="false">Back Up Data</string>
+    <string name="backing_up_data" translatable="false">Saving &amp; verifying backup…</string>
+    <string name="backup_verified_status" translatable="false">Backup saved &amp; verified outside app storage (%1$s).</string>
+    <string name="download_compatible_version" translatable="false">Download Compatible Version</string>
+    <string name="allow_install_permission" translatable="false">Allow Install Permission</string>
+    <string name="install_cancelled_body" translatable="false">BASA %1$s installation was cancelled.</string>
+    <string name="install_permission_body" translatable="false">Install permission is required for BASA %1$s.</string>
+    <string name="install_failed_body" translatable="false">Couldn’t finish installing BASA %1$s.</string>
+    <string name="update_incompatible_body" translatable="false">BASA %1$s cannot be installed over this build.</string>
     <string name="log_copied">Log copied · %1$d lines</string>
     <string name="sign_in_youtube_music">Sign in to YouTube Music</string>
     <string name="choose_a_channel">Choose a channel</string>

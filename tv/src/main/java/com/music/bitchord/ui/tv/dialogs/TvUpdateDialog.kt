@@ -59,16 +59,23 @@ fun TvUpdateDialog(update: AppUpdateChecker.UpdateInfo, onDismiss: () -> Unit) {
         message = when {
             update.apkUrl == null -> "Scan the code with your phone to get this update."
             state is DownloadState.Ready -> "Downloaded. Select Install Now to update."
+            state is DownloadState.MigrationRequired ->
+                "This update uses a different signing certificate from your installed BASA TV build. Back up your data in Settings, uninstall BASA TV, and install the compatible release manually."
             state is DownloadState.Failed -> (state as DownloadState.Failed).message
             else -> null
         },
         width = 512.dp,
         onDismissRequest = onDismiss,
     ) {
-        if (update.apkUrl == null) {
-            TvQrCodeView(content = update.releaseUrl, size = 147.dp)
-            Spacer(modifier = Modifier.height(21.dp))
-            TvDialogButton(text = "OK", onClick = onDismiss, initialFocus = true)
+        if (update.apkUrl == null || state is DownloadState.MigrationRequired) {
+            val targetUrl = (state as? DownloadState.MigrationRequired)?.apkUrl
+                ?.takeIf { it.isNotBlank() }
+                ?: update.releaseUrl
+            if (targetUrl.isNotBlank()) {
+                TvQrCodeView(content = targetUrl, size = 147.dp)
+                Spacer(modifier = Modifier.height(21.dp))
+            }
+            TvDialogButton(text = "Remind Me Later", onClick = onDismiss, initialFocus = true)
         } else {
             TvUpdateControls(state, notes, onDismiss)
         }
@@ -127,17 +134,30 @@ private fun TvUpdateControls(state: DownloadState, notes: String?, onDismiss: ()
                 TvDialogButton(text = "Not Now", onClick = onDismiss)
             }
 
+            is DownloadState.MigrationRequired -> {
+                TvDialogButton(text = "Remind Me Later", onClick = onDismiss, initialFocus = true)
+            }
+
             is DownloadState.Failed -> {
-                TvDialogButton(
-                    text = "Try Again",
-                    onClick = { downloadScope.launch { AppUpdateChecker.downloadApk(context) } },
-                    initialFocus = true,
-                )
+                val cached = s.cachedFile
+                if (cached != null) {
+                    TvDialogButton(
+                        text = "Install Now",
+                        onClick = { AppUpdateChecker.installApk(context, cached) },
+                        initialFocus = true,
+                    )
+                } else {
+                    TvDialogButton(
+                        text = "Try Again",
+                        onClick = { downloadScope.launch { AppUpdateChecker.downloadApk(context) } },
+                        initialFocus = true,
+                    )
+                }
                 Spacer(modifier = Modifier.height(6.dp))
                 TvDialogButton(
                     text = "Not Now",
                     onClick = {
-                        AppUpdateChecker.resetDownload()
+                        if (s.cachedFile == null) AppUpdateChecker.resetDownload()
                         onDismiss()
                     },
                 )

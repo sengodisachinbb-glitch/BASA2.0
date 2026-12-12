@@ -2,6 +2,7 @@ package com.music.bitchord.data.stats
 
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
 import com.music.bitchord.BuildConfig
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.SearchHistory
@@ -12,6 +13,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToStream
+import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.time.Instant
@@ -75,6 +77,101 @@ object Backup {
                 ?: error("Couldn't open that file for writing")
         }
     }
+
+    /** Result of exporting and re-reading a backup outside app-private storage. */
+    data class VerifiedExport(
+        val months: Int,
+        val settings: Int,
+        val byteSize: Long,
+        val displayName: String?,
+    )
+
+    /**
+     * Writes a backup to [target], ensures [target] does not point into
+     * application-private storage that Android deletes on uninstall, and
+     * re-reads the written document to verify that valid BASA backup JSON is
+     * safely persisted before recommending uninstallation.
+     */
+    @OptIn(ExperimentalSerializationApi::class)
+    suspend fun exportAndVerifyExternal(context: Context, target: Uri): Result<VerifiedExport> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                require(!isAppPrivateStorageUri(context, target)) {
+                    "Choose a location outside app-private storage (such as Downloads or Drive) so your backup survives uninstallation."
+                }
+                context.contentResolver.openOutputStream(target, "wt")
+                    ?.use { writeTo(it, pretty = true) }
+                    ?: error("Couldn't open that location for writing.")
+
+                val bytes = context.contentResolver.openInputStream(target)?.use { it.readBytes() }
+                    ?: error("Couldn't reopen the saved backup for verification.")
+                require(bytes.isNotEmpty()) { "Saved backup file is empty." }
+
+                val parsed = runCatching {
+                    json.decodeFromStream(BackupFile.serializer(), bytes.inputStream())
+                }.getOrElse {
+                    error("Saved backup could not be verified as valid BASA backup data.")
+                }
+                require(parsed.app == APP_TAG && parsed.version <= SCHEMA_VERSION) {
+                    "Saved backup verification failed."
+                }
+
+                VerifiedExport(
+                    months = parsed.listening.size,
+                    settings = parsed.settings.size,
+                    byteSize = bytes.size.toLong(),
+                    displayName = queryDisplayName(context, target),
+                )
+            }
+        }
+
+    internal fun isAppPrivateStorageUri(context: Context, uri: Uri): Boolean {
+        return when (uri.scheme?.lowercase()) {
+            "file" -> {
+                val path = uri.path ?: return true
+                val roots = buildList {
+                    context.filesDir?.absolutePath?.let(::add)
+                    context.cacheDir?.absolutePath?.let(::add)
+                    context.dataDir?.absolutePath?.let(::add)
+                    context.getExternalFilesDir(null)?.absolutePath?.let(::add)
+                    context.externalCacheDir?.absolutePath?.let(::add)
+                }
+                isAppPrivatePath(path, roots)
+            }
+            "content" -> isAppPrivateAuthority(uri.authority, context.packageName)
+            else -> true
+        }
+    }
+
+    internal fun isAppPrivatePath(candidatePath: String, privateRoots: List<String>): Boolean {
+        val candidate = runCatching { File(candidatePath).canonicalPath }.getOrElse { candidatePath }
+            .trimEnd('/', '\\')
+        return privateRoots.any { root ->
+            val normalizedRoot = runCatching { File(root).canonicalPath }.getOrElse { root }
+                .trimEnd('/', '\\')
+            normalizedRoot.isNotEmpty() && (
+                candidate.equals(normalizedRoot, ignoreCase = true) ||
+                    candidate.startsWith("$normalizedRoot/", ignoreCase = true) ||
+                    candidate.startsWith("$normalizedRoot\\", ignoreCase = true)
+                )
+        }
+    }
+
+    internal fun isAppPrivateAuthority(authority: String?, packageName: String): Boolean {
+        if (authority.isNullOrBlank()) return false
+        return authority.equals(packageName, ignoreCase = true) ||
+            authority.equals("$packageName.fileprovider", ignoreCase = true)
+    }
+
+    private fun queryDisplayName(context: Context, uri: Uri): String? = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx)?.takeIf { it.isNotBlank() } else null
+                } else null
+            } ?: uri.lastPathSegment?.substringAfterLast('/')
+    }.getOrNull()
 
     /**
      * Writes a backup into [out], returning how many months of listening it
