@@ -115,7 +115,7 @@ class AppUpdateService : Service() {
                 Http.client.newCall(request).execute().use { response ->
                     check(response.isSuccessful) { "Download failed: HTTP ${response.code}" }
                     val body = response.body ?: error("Empty download body")
-                    val total = body.contentLength().takeIf { it > 0 } ?: -1L
+                    val total = body.contentLength().takeIf { it > 0 } ?: expectedSize ?: -1L
 
                     body.byteStream().use { input ->
                         partFile.outputStream().use { output ->
@@ -166,16 +166,7 @@ class AppUpdateService : Service() {
                             "Downloaded APK size does not match the release"
                         !expectedSha256.isNullOrBlank() && !expectedSha256.equals(actualSha256, ignoreCase = true) ->
                             "Downloaded APK failed its SHA-256 check"
-                        else -> {
-                            val archive = runCatching {
-                                packageManager.getPackageArchiveInfo(partFile.absolutePath, 0)
-                            }.getOrNull()
-                            if (!AppUpdateChecker.isExpectedPackage(archive?.packageName, packageName)) {
-                                "Downloaded APK is not $packageName"
-                            } else {
-                                null
-                            }
-                        }
+                        else -> AppUpdateChecker.verifyDownloadedApk(this@AppUpdateService, partFile)
                     }
                     if (failure != null) {
                         partFile.delete()

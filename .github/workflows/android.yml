@@ -53,18 +53,31 @@ jobs:
         cache: gradle
 
     - name: Setup Secrets (Keystore & local.properties)
+      env:
+        KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        EXPECTED_CERT_SHA256: "73aa1de4a75a063582a88763f7e75a0eb4003a3e09bba87a6fc0e7991a5424fe"
       run: |
         echo "LASTFM_API_KEY=${{ secrets.LASTFM_API_KEY }}" > local.properties
         echo "LASTFM_SECRET=${{ secrets.LASTFM_SECRET }}" >> local.properties
         echo "LISTEN_TOGETHER_SERVER=${{ secrets.LISTEN_TOGETHER_SERVER }}" >> local.properties
         echo "BASA_GITHUB_REPO=sengodisachinbb-glitch/BASA2.0" >> local.properties
 
-        echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > basa-release.jks
+        echo "$KEYSTORE_BASE64" | base64 -d > basa-release.jks
+        ACTUAL_SHA256=$(keytool -list -v -keystore basa-release.jks -alias "$KEY_ALIAS" -storepass "$KEYSTORE_PASSWORD" \
+          | grep -i "SHA256:" | head -n1 | sed 's/.*SHA256://I' | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')
+        if [ "$ACTUAL_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
+          echo "::error::Keystore certificate SHA-256 ($ACTUAL_SHA256) does not match permanent BASA signing identity ($EXPECTED_CERT_SHA256)."
+          exit 1
+        fi
+
         {
           echo "storeFile=basa-release.jks"
-          echo "storePassword=${{ secrets.KEYSTORE_PASSWORD }}"
-          echo "keyAlias=${{ secrets.KEY_ALIAS }}"
-          echo "keyPassword=${{ secrets.KEY_PASSWORD }}"
+          echo "storePassword=$KEYSTORE_PASSWORD"
+          echo "keyAlias=$KEY_ALIAS"
+          echo "keyPassword=$KEY_PASSWORD"
         } > keystore.properties
 
     - name: Grant execute permission for gradlew
@@ -72,6 +85,24 @@ jobs:
 
     - name: Build Signed Prod Release APK
       run: ./gradlew assembleProdRelease
+
+    - name: Verify All Production APK Signatures
+      env:
+        EXPECTED_CERT_SHA256: "73aa1de4a75a063582a88763f7e75a0eb4003a3e09bba87a6fc0e7991a5424fe"
+      run: |
+        APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
+        if [ -z "$APKSIGNER" ]; then
+          echo "::error::apksigner not found in ANDROID_HOME/build-tools"
+          exit 1
+        fi
+        for apk in app/build/outputs/apk/prod/release/*.apk wearos/build/outputs/apk/prod/release/*.apk tv/build/outputs/apk/prod/release/*.apk; do
+          echo "Verifying $apk..."
+          OUT=$("$APKSIGNER" verify --print-certs "$apk")
+          echo "$OUT" | grep -iq "SHA-256 digest: $EXPECTED_CERT_SHA256" || {
+            echo "::error::$apk is not signed by the permanent BASA certificate ($EXPECTED_CERT_SHA256)."
+            exit 1
+          }
+        done
 
     - name: Upload APK Artifact
       uses: actions/upload-artifact@v4

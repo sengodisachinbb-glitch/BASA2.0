@@ -74,4 +74,53 @@ class UpdateAssetSelectionTest {
         """.trimIndent()
         assertEquals(expected, cleaned)
     }
+
+    @Test
+    fun `fallback BASA selector matches device ABI and excludes TV and Wear APKs`() {
+        val basaRelease = Json.parseToJsonElement(
+            """
+            {"assets":[
+              {"name":"BASA-Wear-prod-release.apk","browser_download_url":"https://x/wear","state":"uploaded","digest":"sha256:${"e".repeat(64)}","size":50},
+              {"name":"BASA-TV-prod-arm64-v8a-release.apk","browser_download_url":"https://x/tv","state":"uploaded","digest":"sha256:${"d".repeat(64)}","size":80},
+              {"name":"BASA-prod-universal-release.apk","browser_download_url":"https://x/universal","state":"uploaded","digest":"sha256:${"a".repeat(64)}","size":100},
+              {"name":"BASA-prod-arm64-v8a-release.apk","browser_download_url":"https://x/arm64","state":"uploaded","digest":"sha256:${"b".repeat(64)}","size":70}
+            ]}
+            """.trimIndent(),
+        ).jsonObject
+
+        val phoneArm64 = AppUpdateChecker.selectBasaFallbackApk(
+            basaRelease,
+            listOf("arm64-v8a", "armeabi-v7a"),
+            isTv = false,
+        )
+        assertEquals("BASA-prod-arm64-v8a-release.apk", phoneArm64?.name)
+
+        val phoneFallback = AppUpdateChecker.selectBasaFallbackApk(
+            basaRelease,
+            listOf("x86"),
+            isTv = false,
+        )
+        assertEquals("BASA-prod-universal-release.apk", phoneFallback?.name)
+
+        val tvArm64 = AppUpdateChecker.selectBasaFallbackApk(
+            basaRelease,
+            listOf("arm64-v8a"),
+            isTv = true,
+        )
+        assertEquals("BASA-TV-prod-arm64-v8a-release.apk", tvArm64?.name)
+    }
+
+    @Test
+    fun `signing certificate and versionCode compatibility checks enforce update safety`() {
+        val permCert = setOf("73aa1de4a75a063582a88763f7e75a0eb4003a3e09bba87a6fc0e7991a5424fe")
+        val otherCert = setOf("065ddec43d266f68f6e7aed4575ecd6b34b1e3116dcf287ba8fd81b4e1bbb076")
+
+        assertEquals(true, AppUpdateChecker.hasMatchingSigningCertificate(permCert, permCert))
+        assertEquals(false, AppUpdateChecker.hasMatchingSigningCertificate(permCert, otherCert))
+        assertEquals(false, AppUpdateChecker.hasMatchingSigningCertificate(emptySet(), permCert))
+
+        assertEquals(true, AppUpdateChecker.isCompatibleVersionCode(44L, 43L))
+        assertEquals(true, AppUpdateChecker.isCompatibleVersionCode(44L, 44L))
+        assertEquals(false, AppUpdateChecker.isCompatibleVersionCode(42L, 43L))
+    }
 }

@@ -2,11 +2,14 @@ package com.music.bitchord.data
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
 import com.music.bitchord.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -21,6 +24,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Request
 import java.io.File
+import java.security.MessageDigest
+import java.util.Locale
 
 /**
  * BASA ships as a sideloaded APK off GitHub Releases rather than through
@@ -111,8 +116,10 @@ object AppUpdateChecker {
             val release = json.parseToJsonElement(body) as? JsonObject ?: return@runCatching
             val tag = release["tag_name"]?.jsonPrimitive?.contentOrNull ?: return@runCatching
             val url = release["html_url"]?.jsonPrimitive?.contentOrNull ?: ""
-            val asset = selectUpdateApk(release, Build.SUPPORTED_ABIS.toList(), BuildConfig.UPDATE_APK_PREFIX)
-                ?: selectFallbackBasaAsset(release)
+            val abis = Build.SUPPORTED_ABIS.toList()
+            val isTv = BuildConfig.UPDATE_APK_PREFIX.contains("TV", ignoreCase = true)
+            val asset = selectUpdateApk(release, abis, BuildConfig.UPDATE_APK_PREFIX)
+                ?: selectBasaFallbackApk(release, abis, isTv)
             val rawNotes = release["body"]?.jsonPrimitive?.contentOrNull
             val notes = sanitizeWhatsNew(rawNotes)
             val latest = tag.removePrefix("v")
@@ -281,8 +288,12 @@ object AppUpdateChecker {
             if (latest != null && file.name == "basa-$latest.apk" && file.length() > 0) {
                 val marker = File(dir, "basa-$latest.apk.ready")
                 if (marker.exists()) {
-                    _download.value = DownloadState.Ready(file)
-                    continue
+                    if (verifyDownloadedApk(context, file) == null) {
+                        _download.value = DownloadState.Ready(file)
+                        continue
+                    } else {
+                        marker.delete()
+                    }
                 }
             }
             if (latest != null && file.name == "basa-$latest.apk.ready") {
@@ -333,49 +344,39 @@ object AppUpdateChecker {
      * "universal" differently from `<prefix>vX.Y.Z_<abi>.apk` (e.g. Gradle's default
      * `BASA-prod-arm64-v8a-release.apk`).
      */
-    private fun selectFallbackBasaAsset(release: JsonObject): UpdateAsset? = runCatching {
+    internal fun selectBasaFallbackApk(
+        release: JsonObject,
+        supportedAbis: List<String>,
+        isTv: Boolean,
+    ): UpdateAsset? = runCatching {
         val assets = release["assets"]?.jsonArray
             ?.mapNotNull { it as? JsonObject }
             ?: emptyList()
 
-        val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull() ?: ""
-        val isTv = BuildConfig.UPDATE_APK_PREFIX.contains("TV", ignoreCase = true)
-
-        val targetAsset = assets.firstOrNull { asset ->
-            val name = asset["name"]?.jsonPrimitive?.contentOrNull ?: ""
-            name.contains("basa", ignoreCase = true) &&
-                name.contains("-tv", ignoreCase = true) == isTv &&
-                name.endsWith(".apk", ignoreCase = true) &&
-                (primaryAbi.isNotEmpty() && name.contains(primaryAbi, ignoreCase = true)) &&
-                asset["state"]?.jsonPrimitive?.contentOrNull == "uploaded"
-        } ?: assets.firstOrNull { asset ->
-            val name = asset["name"]?.jsonPrimitive?.contentOrNull ?: ""
-            name.contains("basa", ignoreCase = true) &&
-                name.contains("-tv", ignoreCase = true) == isTv &&
-                name.endsWith(".apk", ignoreCase = true) &&
-                name.contains("universal", ignoreCase = true) &&
-                asset["state"]?.jsonPrimitive?.contentOrNull == "uploaded"
-        } ?: assets.firstOrNull { asset ->
-            val name = asset["name"]?.jsonPrimitive?.contentOrNull ?: ""
-            name.contains("basa", ignoreCase = true) &&
-                name.contains("-tv", ignoreCase = true) == isTv &&
-                name.endsWith(".apk", ignoreCase = true) &&
-                asset["state"]?.jsonPrimitive?.contentOrNull == "uploaded"
-        } ?: assets.firstOrNull { asset ->
+        val uploadedApks = assets.filter { asset ->
             val name = asset["name"]?.jsonPrimitive?.contentOrNull ?: ""
             name.endsWith(".apk", ignoreCase = true) &&
-                (primaryAbi.isNotEmpty() && name.contains(primaryAbi, ignoreCase = true)) &&
-                asset["state"]?.jsonPrimitive?.contentOrNull == "uploaded"
-        } ?: assets.firstOrNull { asset ->
-            val name = asset["name"]?.jsonPrimitive?.contentOrNull ?: ""
-            name.endsWith(".apk", ignoreCase = true) &&
-                name.contains("universal", ignoreCase = true) &&
-                asset["state"]?.jsonPrimitive?.contentOrNull == "uploaded"
-        } ?: assets.firstOrNull { asset ->
-            val name = asset["name"]?.jsonPrimitive?.contentOrNull ?: ""
-            name.endsWith(".apk", ignoreCase = true) &&
+                !name.contains("wear", ignoreCase = true) &&
+                name.contains("-tv", ignoreCase = true) == isTv &&
                 asset["state"]?.jsonPrimitive?.contentOrNull == "uploaded"
         }
+
+        val basaApks = uploadedApks.filter { asset ->
+            (asset["name"]?.jsonPrimitive?.contentOrNull ?: "").contains("basa", ignoreCase = true)
+        }
+
+        fun pickByAbiOrUniversal(pool: List<JsonObject>): JsonObject? {
+            for (abi in supportedAbis) {
+                pool.firstOrNull { asset ->
+                    (asset["name"]?.jsonPrimitive?.contentOrNull ?: "").contains(abi, ignoreCase = true)
+                }?.let { return it }
+            }
+            return pool.firstOrNull { asset ->
+                (asset["name"]?.jsonPrimitive?.contentOrNull ?: "").contains("universal", ignoreCase = true)
+            } ?: pool.firstOrNull()
+        }
+
+        val targetAsset = pickByAbiOrUniversal(basaApks) ?: pickByAbiOrUniversal(uploadedApks)
 
         targetAsset?.let { asset ->
             val name = asset["name"]?.jsonPrimitive?.contentOrNull ?: return@let null
@@ -455,7 +456,8 @@ object AppUpdateChecker {
     }
 
     /**
-     * Hands a downloaded APK to the system installer after verifying its package name.
+     * Hands a downloaded APK to the system installer after verifying package identity,
+     * versionCode monotonicity, and signing certificate compatibility.
      */
     fun installApk(context: Context, file: File) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -468,20 +470,101 @@ object AppUpdateChecker {
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 )
             }.isSuccess
-            if (opened) return
-        }
-        val archive = runCatching { context.packageManager.getPackageArchiveInfo(file.absolutePath, 0) }.getOrNull()
-        if (!isExpectedPackage(archive?.packageName, context.packageName)) {
-            file.delete()
-            File(file.parentFile, "${file.name}.ready").delete()
-            _download.value = DownloadState.Failed("Downloaded APK is not ${context.packageName}")
+            if (!opened) {
+                _download.value = DownloadState.Failed(
+                    "Enable \"Install unknown apps\" permission for BASA to install updates.",
+                )
+            }
             return
         }
-        runCatching {
+        val compatibilityError = verifyDownloadedApk(context, file)
+        if (compatibilityError != null) {
+            file.delete()
+            File(file.parentFile, "${file.name}.ready").delete()
+            _download.value = DownloadState.Failed(compatibilityError)
+            return
+        }
+        val started = runCatching {
             val intent = getInstallIntent(context, file)
             context.startActivity(intent)
         }
+        if (started.isFailure) {
+            _download.value = DownloadState.Failed(
+                started.exceptionOrNull()?.message ?: "Unable to open the system package installer.",
+            )
+        }
     }
+
+    /**
+     * Validates that [file] is a readable APK matching the installed package ID,
+     * has a non-downgrading versionCode, and shares at least one signing certificate
+     * SHA-256 digest with the currently installed app. Returns null if compatible.
+     */
+    internal fun verifyDownloadedApk(context: Context, file: File): String? {
+        if (!file.exists() || file.length() <= 0L) {
+            return "Downloaded APK file is missing or empty."
+        }
+        val pm = context.packageManager
+        @Suppress("DEPRECATION")
+        val signingFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        val archive = runCatching { pm.getPackageArchiveInfo(file.absolutePath, signingFlag) }.getOrNull()
+        if (!isExpectedPackage(archive?.packageName, context.packageName)) {
+            return "Downloaded APK is not ${context.packageName}."
+        }
+        val installed = runCatching { pm.getPackageInfo(context.packageName, signingFlag) }.getOrNull()
+        if (installed != null) {
+            val archiveCode = PackageInfoCompat.getLongVersionCode(archive!!)
+            val installedCode = PackageInfoCompat.getLongVersionCode(installed)
+            if (!isCompatibleVersionCode(archiveCode, installedCode)) {
+                return "Downloaded update (versionCode $archiveCode) is older than the installed version ($installedCode)."
+            }
+            val archiveCerts = signingCertificateDigests(archive)
+            val installedCerts = signingCertificateDigests(installed)
+            if (!hasMatchingSigningCertificate(archiveCerts, installedCerts)) {
+                return "Update signing certificate does not match the installed app. Back up your data, uninstall this build, and install the new release manually."
+            }
+        }
+        return null
+    }
+
+    internal fun signingCertificateDigests(info: PackageInfo?): Set<String> {
+        if (info == null) return emptySet()
+        val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = info.signingInfo ?: return emptySet()
+            if (signingInfo.hasMultipleSigners()) {
+                signingInfo.apkContentsSigners
+            } else {
+                signingInfo.signingCertificateHistory
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures
+        } ?: return emptySet()
+
+        return signatures.mapNotNull { sig ->
+            runCatching {
+                MessageDigest.getInstance("SHA-256")
+                    .digest(sig.toByteArray())
+                    .joinToString("") { "%02x".format(Locale.ROOT, it) }
+            }.getOrNull()
+        }.toSet()
+    }
+
+    /** Whether [archiveDigests] and [installedDigests] share at least one signing certificate SHA-256. */
+    internal fun hasMatchingSigningCertificate(
+        archiveDigests: Set<String>,
+        installedDigests: Set<String>,
+    ): Boolean = archiveDigests.isNotEmpty() &&
+        installedDigests.isNotEmpty() &&
+        archiveDigests.any { it in installedDigests }
+
+    /** Whether [archiveVersionCode] can update [installedVersionCode] without a downgrade. */
+    internal fun isCompatibleVersionCode(archiveVersionCode: Long, installedVersionCode: Long): Boolean =
+        archiveVersionCode >= installedVersionCode
 
     /** Whether a downloaded APK's package is the one installed; an unreadable archive is not. */
     internal fun isExpectedPackage(archivePackage: String?, ownPackage: String): Boolean =
