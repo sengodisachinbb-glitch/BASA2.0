@@ -1,5 +1,6 @@
 package com.music.bitchord.wear.ui
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -20,7 +21,6 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.wear.compose.material3.Icon
 import androidx.wear.compose.material3.Text
 import com.music.bitchord.wear.R
 import com.music.bitchord.wear.data.NowPlaying
@@ -102,10 +102,10 @@ fun AmbientPlayer(np: NowPlaying, ambient: Ambient) {
             )
         }
         // The Home page's mark, as Spotify keeps its own at the foot of the AOD.
-        Icon(
+        Image(
             painter = painterResource(R.drawable.ic_logo),
-            contentDescription = null,
-            tint = secondary,
+            contentDescription = "BASA",
+            alpha = if (ambient.lowBit) 1f else 0.55f,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .offset(shift.x.dp, shift.y.dp)
@@ -115,5 +115,5 @@ fun AmbientPlayer(np: NowPlaying, ambient: Ambient) {
     }
 }
 
-/** ic_logo's viewport, 730 x 484 — as the phone's Home draws it. */
+/** ic_logo's viewport, 450 x 560 — as the phone's Home draws it. */
 private const val LOGO_ASPECT = 450f / 560f

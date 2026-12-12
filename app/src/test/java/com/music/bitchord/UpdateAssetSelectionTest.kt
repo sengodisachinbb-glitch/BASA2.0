@@ -49,4 +49,29 @@ class UpdateAssetSelectionTest {
         assertEquals(false, AppUpdateChecker.isExpectedPackage("com.music.bitchord", "com.dev.bitchord"))
         assertEquals(false, AppUpdateChecker.isExpectedPackage(null, "com.music.bitchord"))
     }
+
+    @Test
+    fun `release notes strip github, discord, promo links and adapt BitChord branding`() {
+        val raw = """
+            ## What's New
+            - Improved lossless audio playback in BitChord
+            - Fixed Bit Chord TV queue sync
+            - Technical note: package com.music.bitchord stays unchanged
+            - Join our Discord: https://discord.gg/example
+            - Full changelog: https://github.com/kushagrasinghx/BitChord/compare/v1.9.0...v1.10.1
+            - Support the developer on https://buymeacoffee.com/example
+
+            ## Support
+            Donate via https://ko-fi.com/example
+        """.trimIndent()
+
+        val cleaned = AppUpdateChecker.sanitizeWhatsNew(raw)
+        val expected = """
+            ## What's New
+            - Improved lossless audio playback in BASA
+            - Fixed BASA TV queue sync
+            - Technical note: package com.music.bitchord stays unchanged
+        """.trimIndent()
+        assertEquals(expected, cleaned)
+    }
 }

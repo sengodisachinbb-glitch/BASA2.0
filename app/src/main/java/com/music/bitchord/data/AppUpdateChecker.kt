@@ -161,6 +161,12 @@ object AppUpdateChecker {
                     headerText.startsWith("asset") ||
                     headerText.startsWith("contributor") ||
                     headerText.startsWith("support") ||
+                    headerText.startsWith("donate") ||
+                    headerText.startsWith("sponsor") ||
+                    headerText.startsWith("community") ||
+                    headerText.startsWith("social") ||
+                    headerText.startsWith("follow") ||
+                    headerText.contains("buy me a coffee") ||
                     headerText.contains("discord") ||
                     headerText.contains("github")
                 ) {
@@ -181,18 +187,41 @@ object AppUpdateChecker {
             // Strip Discord links, server invites, or support channel lines
             if (trimmed.contains("discord.gg", ignoreCase = true) ||
                 trimmed.contains("discord.com/invite", ignoreCase = true) ||
+                trimmed.contains("discord.com/", ignoreCase = true) ||
                 trimmed.contains("support channel", ignoreCase = true) ||
                 trimmed.equals("discord", ignoreCase = true)
             ) {
                 continue
             }
 
-            // Strip GitHub links, commit diffs, or PR changelog details
+            // Strip GitHub links, commit diffs, PR changelog details, and promotional/social links
             if (trimmed.contains("github.com", ignoreCase = true) ||
                 trimmed.startsWith("Full list of changes", ignoreCase = true) ||
                 trimmed.startsWith("Full changelog", ignoreCase = true) ||
                 trimmed.contains("pull request", ignoreCase = true) ||
-                trimmed.contains("git commit", ignoreCase = true)
+                trimmed.contains("git commit", ignoreCase = true) ||
+                trimmed.contains("buymeacoffee.com", ignoreCase = true) ||
+                trimmed.contains("ko-fi.com", ignoreCase = true) ||
+                trimmed.contains("patreon.com", ignoreCase = true) ||
+                trimmed.contains("paypal.me", ignoreCase = true) ||
+                trimmed.contains("paypal.com", ignoreCase = true) ||
+                trimmed.contains("liberapay.com", ignoreCase = true) ||
+                trimmed.contains("opencollective.com", ignoreCase = true) ||
+                trimmed.contains("twitter.com/", ignoreCase = true) ||
+                trimmed.contains("x.com/", ignoreCase = true) ||
+                trimmed.contains("t.me/", ignoreCase = true) ||
+                trimmed.contains("telegram.me/", ignoreCase = true) ||
+                trimmed.contains("reddit.com/r/", ignoreCase = true) ||
+                trimmed.contains("shields.io", ignoreCase = true) ||
+                trimmed.contains("support the developer", ignoreCase = true) ||
+                trimmed.contains("support this project", ignoreCase = true) ||
+                trimmed.contains("buy me a coffee", ignoreCase = true) ||
+                trimmed.contains("join our discord", ignoreCase = true) ||
+                trimmed.contains("join the discord", ignoreCase = true) ||
+                trimmed.contains("follow me on", ignoreCase = true) ||
+                trimmed.contains("star the repo", ignoreCase = true) ||
+                trimmed.contains("star on github", ignoreCase = true) ||
+                trimmed.contains("become a sponsor", ignoreCase = true)
             ) {
                 continue
             }
@@ -219,20 +248,15 @@ object AppUpdateChecker {
                 continue
             }
 
-            // Remove inline markdown links pointing to github or discord
+            // Remove inline markdown links or bare URLs pointing to GitHub, Discord, or promo/social sites
             var cleanLine = line
-                .replace(Regex("\\[([^\\]]+)\\]\\(https?://github\\.com[^)]*\\)"), "$1")
-                .replace(Regex("\\[([^\\]]+)\\]\\(https?://discord[^)]*\\)"), "$1")
-                .replace(Regex("\\(\\s*https?://github\\.com/\\S+\\s*\\)"), "")
-                .replace(Regex("\\(\\s*https?://discord\\.(?:gg|com)/\\S+\\s*\\)"), "")
-                .replace(Regex("https?://github\\.com/\\S+"), "")
-                .replace(Regex("https?://discord\\.(?:gg|com)/\\S+"), "")
+                .replace(Regex("""\[([^\]]+)\]\(https?://(?:github\.com|discord\.(?:gg|com)|buymeacoffee\.com|ko-fi\.com|patreon\.com|paypal\.(?:com|me)|liberapay\.com|opencollective\.com|twitter\.com|x\.com|t\.me|telegram\.me)[^)]*\)""", RegexOption.IGNORE_CASE), "$1")
+                .replace(Regex("""\(\s*https?://(?:github\.com|discord\.(?:gg|com)|buymeacoffee\.com|ko-fi\.com|patreon\.com|paypal\.(?:com|me)|liberapay\.com|opencollective\.com|twitter\.com|x\.com|t\.me|telegram\.me)\S*\s*\)""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""https?://(?:github\.com|discord\.(?:gg|com)|buymeacoffee\.com|ko-fi\.com|patreon\.com|paypal\.(?:com|me)|liberapay\.com|opencollective\.com|twitter\.com|x\.com|t\.me|telegram\.me)\S*""", RegexOption.IGNORE_CASE), "")
 
-            // Replace any occurrence of "BitChord" or "bitchord" with "BASA"
+            // Adapt BitChord product branding to BASA without modifying package names or file paths
             cleanLine = cleanLine
-                .replace("BitChord", "BASA", ignoreCase = false)
-                .replace("bitchord", "basa", ignoreCase = false)
-                .replace("BITCHORD", "BASA", ignoreCase = false)
+                .replace(Regex("""(?<![./_])\bBit\s*Chord\b(?![./_])""", RegexOption.IGNORE_CASE), "BASA")
 
             keptLines.add(cleanLine)
         }
