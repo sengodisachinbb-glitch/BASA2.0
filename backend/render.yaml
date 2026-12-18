@@ -1,7 +1,7 @@
-# Render blueprint for BitChord Listen Together (Go backend)
+# Render blueprint for BASA Listen Together (Go backend)
 #
-# Deploy this service manually on Render Dashboard (Recommended):
-# - New -> Web Service, connect repo
+# Deploy via Render Dashboard -> New -> Blueprint (connect BASA2.0 repo),
+# or manually via New -> Web Service:
 # - Root Directory: backend
 # - Runtime: Go
 # - Build Command: go build -o server .
@@ -13,7 +13,7 @@
 
 services:
   - type: web
-    name: bitchord-listen-together
+    name: basa-listen-together
     runtime: go
     plan: free
     region: singapore
